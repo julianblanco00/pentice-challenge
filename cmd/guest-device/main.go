@@ -66,17 +66,17 @@ func run(log *slog.Logger, cfg config) error {
 	dev := device.New(inbox, lossy, log)
 	defer dev.Close()
 
+	// A phone without signal can't register either: it registers once it is online, like the app's connectivity callback.
 	if cfg.offlineFor > 0 {
 		dev.SetOnline(false)
-		// Coming back online re-registers, like the app's connectivity callback.
 		timer := time.AfterFunc(cfg.offlineFor, func() {
 			dev.SetOnline(true)
 			registerUntilDone(ctx, log, cfg.serverURL, cfg.guest, cfg.endpoint)
 		})
 		defer timer.Stop()
+	} else {
+		go registerUntilDone(ctx, log, cfg.serverURL, cfg.guest, cfg.endpoint)
 	}
-
-	go registerUntilDone(ctx, log, cfg.serverURL, cfg.guest, cfg.endpoint)
 
 	srv := &http.Server{Addr: cfg.addr, Handler: dev.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)

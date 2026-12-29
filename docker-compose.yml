@@ -1,21 +1,21 @@
-# docker compose up --build: server + two simulated phones.
+# docker compose up --build: the server and two simulated phones. Carla's phone starts later (see README).
 services:
   server:
     build: .
     image: pentice-booking
     ports: ["3000:3000"]
 
-  # Ana's phone: starts offline for 5s and loses half of its acks.
+  # Ana's phone: loses 70% of its acks, so the server resends and the phone must dedup.
   ana:
     build: .
     image: pentice-booking
     entrypoint: ["guest-device"]
     command: ["-guest", "ana@example.com", "-addr", ":4001", "-endpoint", "http://ana:4001/notifications",
-              "-server", "http://server:3000", "-offline-for", "5s", "-ack-drop", "0.5"]
+              "-server", "http://server:3000", "-ack-drop", "0.7"]
     ports: ["4001:4001"]
     depends_on: [server]
 
-  # Bob's phone: well behaved.
+  # Bob's phone: well behaved. Stop and start it to simulate a phone that is off.
   bob:
     build: .
     image: pentice-booking
@@ -23,4 +23,15 @@ services:
     command: ["-guest", "bob@example.com", "-addr", ":4002", "-endpoint", "http://bob:4002/notifications",
               "-server", "http://server:3000"]
     ports: ["4002:4002"]
+    depends_on: [server]
+
+  # Carla's phone: not started by `up`; start it after booking to see a guest whose device registers late.
+  carla:
+    build: .
+    image: pentice-booking
+    profiles: ["late"]
+    entrypoint: ["guest-device"]
+    command: ["-guest", "carla@example.com", "-addr", ":4003", "-endpoint", "http://carla:4003/notifications",
+              "-server", "http://server:3000"]
+    ports: ["4003:4003"]
     depends_on: [server]
