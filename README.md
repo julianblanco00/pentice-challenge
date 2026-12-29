@@ -195,12 +195,12 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 - **`POST /bookings` is idempotent per `reservationId`.** A retried POST returns the same booking and never creates a second code. The same `reservationId` with a different guest is a caller bug, not a retry, so it gets `409 Conflict`.
 - **The guest contact is a free-form string** (email or phone) and isn't validated beyond length. It's matched case-insensitively.
 - **`GET /{code}` returns a public view.** The guest is masked (`a***@example.com`) and only the delivery status is shown. Attempt counts and errors stay internal.
-- **`GET /{code}` is public by code, as the brief asks, so the code is the credential.** To slow down guessing, a client (by IP) that looks up 10 unknown codes within a minute gets `429` with `Retry-After` for every lookup until that minute is over. Malformed and existing codes don't count. The IP is the connection's address; `X-Forwarded-For` is ignored, because trusting it without a known proxy would let anyone pick their own IP. IPv6 clients are counted per `/64`, since one host can rotate through a whole `/64`.
+- **`GET /{code}` is public by code, as the brief asks, so the code is the credential.** There is no real authentication (see NOT BUILT → *Auth*); the limit below is only a stopgap against guessing. To slow down guessing, a client (by IP) that looks up 10 unknown codes within a minute gets `429` with `Retry-After` for every lookup until that minute is over. Malformed and existing codes don't count. The IP is the connection's address; `X-Forwarded-For` is ignored, because trusting it without a known proxy would let anyone pick their own IP. IPv6 clients are counted per `/64`, since one host can rotate through a whole `/64`.
 - **No UI.** The brief says it's optional.
 
 ## NOT BUILT
 
-- **Auth.** Nothing is authenticated. By how bad it is:
+- **Auth.** Nothing is authenticated, and this is the biggest thing missing for production: it needs a real authentication system (guest accounts and sign-in in the app, sessions or tokens, service credentials for the booking system), not patches per endpoint. The `GET /{code}` limit below is not authentication; it only slows down guessing. The gaps, by how bad they are:
 
   | Endpoint | Who can call it today | What an attacker can do | In production |
   |---|---|---|---|
