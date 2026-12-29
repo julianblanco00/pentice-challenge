@@ -19,6 +19,18 @@ import (
 
 func newServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	return newServerWith(t, controller.NewMissLimiter(100, time.Minute, time.Now))
+}
+
+func newServerWith(t *testing.T, misses *controller.MissLimiter) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(newHandler(t, misses))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newHandler(t *testing.T, misses *controller.MissLimiter) http.Handler {
+	t.Helper()
 	repo, err := repository.OpenBookingRepository(t.Context(), storage.NewMemoryPersister())
 	if err != nil {
 		t.Fatal(err)
@@ -30,13 +42,11 @@ func newServer(t *testing.T) *httptest.Server {
 	log := slog.New(slog.DiscardHandler)
 	deliveries := service.NewDeliveryService(repo, deviceRepo, nil, service.DeliveryConfig{}, log, time.Now)
 	bookings := service.NewBookingService(repo, func() (string, error) { return "a2b34", nil }, time.Now, nil)
-	srv := httptest.NewServer(controller.NewRouter(
-		controller.NewBookingController(bookings, log),
+	return controller.NewRouter(
+		controller.NewBookingController(bookings, misses, log),
 		controller.NewDeliveryController(deliveries, log),
 		controller.NewDeviceController(service.NewDeviceService(deviceRepo, nil, log, time.Now), log),
-	))
-	t.Cleanup(srv.Close)
-	return srv
+	)
 }
 
 func post(t *testing.T, srv *httptest.Server, body string) (int, string) {
@@ -263,5 +273,75 @@ func TestGetBookingUnknownCode(t *testing.T) {
 	status, body := get(t, srv, "/zzzzz")
 	if status != http.StatusNotFound || body != "{\"error\":\"unknown confirmation code\"}\n" {
 		t.Fatalf("got %d %q", status, body)
+	}
+}
+
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) Now() time.Time          { return c.t }
+func (c *fakeClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func TestGetBookingBlocksAClientAfterTooManyUnknownCodes(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	srv := newServerWith(t, controller.NewMissLimiter(3, time.Minute, clock.Now))
+	post(t, srv, `{"reservationId":"R123","guest":"ana@example.com"}`)
+
+	for range 3 {
+		if status, body := get(t, srv, "/zzzzz"); status != http.StatusNotFound {
+			t.Fatalf("miss within limit: want 404, got %d (%s)", status, body)
+		}
+	}
+	for _, path := range []string{"/zzzzz", "/a2b34"} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "60" {
+			t.Fatalf("%s while blocked: got %d, Retry-After %q", path, resp.StatusCode, resp.Header.Get("Retry-After"))
+		}
+	}
+
+	clock.Advance(time.Minute)
+	if status, body := get(t, srv, "/a2b34"); status != http.StatusOK {
+		t.Fatalf("after the window: want 200, got %d (%s)", status, body)
+	}
+}
+
+func TestGetBookingDoesNotCountKnownOrMalformedCodes(t *testing.T) {
+	srv := newServerWith(t, controller.NewMissLimiter(1, time.Minute, time.Now))
+	post(t, srv, `{"reservationId":"R123","guest":"ana@example.com"}`)
+
+	for range 5 {
+		get(t, srv, "/a2b34")
+		get(t, srv, "/bad!!")
+	}
+	if status, body := get(t, srv, "/zzzzz"); status != http.StatusNotFound {
+		t.Fatalf("first miss: want 404, got %d (%s)", status, body)
+	}
+	if status, _ := get(t, srv, "/zzzzz"); status != http.StatusTooManyRequests {
+		t.Fatalf("second miss: want 429, got %d", status)
+	}
+}
+
+func TestGetBookingCountsAnIPv6NetworkAsOneClient(t *testing.T) {
+	h := newHandler(t, controller.NewMissLimiter(2, time.Minute, time.Now))
+	lookup := func(remoteAddr string) int {
+		req := httptest.NewRequest(http.MethodGet, "/zzzzz", nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	lookup("[2001:db8:1:2::1]:1000")
+	lookup("[2001:db8:1:2::2]:1000")
+	if got := lookup("[2001:db8:1:2:ffff::3]:1000"); got != http.StatusTooManyRequests {
+		t.Fatalf("third address in the same /64: want 429, got %d", got)
+	}
+	if got := lookup("[2001:db8:1:3::1]:1000"); got != http.StatusNotFound {
+		t.Fatalf("another /64: want 404, got %d", got)
+	}
+	if got := lookup("192.0.2.1:1000"); got != http.StatusNotFound {
+		t.Fatalf("IPv4 client: want 404, got %d", got)
 	}
 }

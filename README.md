@@ -16,7 +16,7 @@ Go 1.26, standard library only, no database.
 | Endpoint | What it does |
 |---|---|
 | `POST /bookings` `{"reservationId","guest"}` | Creates the booking and a unique code. Returns `201`, or `200` if that reservation already exists (idempotent), or `409` if it exists for another guest. The code is **not** in the response. |
-| `GET /{code}` | Public booking details: masked guest contact and delivery status. Case-insensitive. Returns `400` for a malformed code, `404` for an unknown one. |
+| `GET /{code}` | Public booking details: masked guest contact and delivery status. Case-insensitive. Returns `400` for a malformed code, `404` for an unknown one, and `429` after too many unknown codes from one client. |
 | `PUT /devices` `{"guest","endpoint"}` | The guest's app registers where it receives confirmations (stands in for a push token). |
 | `POST /deliveries/{code}/ack` | The device confirms receipt. Idempotent. |
 
@@ -113,6 +113,15 @@ curl localhost:4003/inbox
 # R7 arrives within about a second of Carla's phone registering
 ```
 
+**8. Guessing codes gets you blocked** (run it last: it blocks your IP's lookups for a minute)
+
+```bash
+for c in aaaa1 aaaa2 aaaa3 aaaa4 aaaa5 aaaa6 aaaa7 aaaa8 aaaa9 aaaa0; do curl -s -o /dev/null -w '%{http_code} ' localhost:3000/$c; done; echo
+# 404 ten times
+curl -i localhost:3000/<a real code>
+# 429 Too Many Requests, Retry-After: <seconds>: blocked even for a real code until the minute is over
+```
+
 **Clean up:** `docker compose --profile late down` stops everything and drops the data.
 
 **Tests without installing Go:**
@@ -186,12 +195,20 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 - **`POST /bookings` is idempotent per `reservationId`.** A retried POST returns the same booking and never creates a second code. The same `reservationId` with a different guest is a caller bug, not a retry, so it gets `409 Conflict`.
 - **The guest contact is a free-form string** (email or phone) and isn't validated beyond length. It's matched case-insensitively.
 - **`GET /{code}` returns a public view.** The guest is masked (`a***@example.com`) and only the delivery status is shown. Attempt counts and errors stay internal.
+- **`GET /{code}` is public by code, as the brief asks, so the code is the credential.** To slow down guessing, a client (by IP) that looks up 10 unknown codes within a minute gets `429` with `Retry-After` for every lookup until that minute is over. Malformed and existing codes don't count. The IP is the connection's address; `X-Forwarded-For` is ignored, because trusting it without a known proxy would let anyone pick their own IP. IPv6 clients are counted per `/64`, since one host can rotate through a whole `/64`.
 - **No UI.** The brief says it's optional.
 
 ## NOT BUILT
 
-- **Auth.** Anyone could register a device endpoint for another guest and receive their confirmations, or ack on their behalf. Accepting arbitrary URLs also opens SSRF (getting the server to call internal addresses). Because registering also brings pending deliveries forward, anyone who knows a guest's contact can make the server skip that guest's backoff and resend repeatedly (and rewrite the bookings file each time); no other guest is affected and sends never overlap. In production: authenticated registration, real push-provider tokens instead of URLs, and a per-guest cooldown on "bring forward".
-- **Protection against guessing codes on `GET /{code}`.** A 5-character code is a weak secret: with 1M bookings, 1 in 60 random codes hits. Masking limits what leaks. Next steps would be rate limiting per client, lockout after repeated misses, or a second factor (e.g. last name).
+- **Auth.** Nothing is authenticated. By how bad it is:
+
+  | Endpoint | Who can call it today | What an attacker can do | In production |
+  |---|---|---|---|
+  | `PUT /devices` | anyone | Register their own phone with someone else's contact and receive that guest's confirmations, code included. Arbitrary URLs also allow SSRF (making the server call internal addresses), and registering brings deliveries forward, so it can force resends. | The guest signs in to the app; the device is registered for the signed-in guest, not for the contact in the body. Real push tokens instead of URLs, and a per-guest cooldown on "bring forward". |
+  | `POST /deliveries/{code}/ack` | anyone with the code | Mark as delivered a confirmation the guest never got. | Accept acks only from the device registered for that booking's guest. |
+  | `GET /{code}` | anyone with the code, or who guesses it | See the reservation id, date and status (contact masked). | Two levels, like airlines: the code alone shows only the status; code + a second factor (the guest's email, or the signed-in guest) shows the booking. Rate limiting is built (see ASSUMPTIONS). |
+  | `POST /bookings` | anyone | Create fake bookings and fill the code space. | Service-to-service auth for the booking system (API key or mTLS). |
+- **Stronger protection against guessing codes.** A 5-character code is a weak secret: with 1M bookings, 1 in 60 random codes hits. The per-IP limit slows one client down, but many IPs (a botnet) still get 10 tries a minute each, and blocks are in memory, so they reset on restart and aren't shared between servers. Accepted limits of this version: everyone behind one NAT or proxy shares a counter, so one guesser blocks them all; a fixed window allows up to 20 misses around its edge; parallel misses can overshoot the limit slightly; and the counter map has no size cap (one entry per client, dropped once a minute). Next steps: the second factor above, a global miss rate alarm, longer codes, and a shared store (e.g. Redis) for the counters.
 - **Code recycling.** Codes are never freed. As the space fills up, collisions grow, and once it's full creating a booking returns `503`. A fix is freeing codes after checkout plus a grace period, but that relaxes "unique" to "unique among active bookings", which is a product decision.
 - **Storage that scales.** Every write rewrites the whole JSON file. Finding due deliveries scans every booking. The `fsync` runs under the write lock, so reads wait during writes. Only one process can use a data directory. Next step: an append-only log, or a real database with a unique index.
 - **Scale: many guests offline at once.** The slow phase keeps 100k phones that are off at roughly 110 attempts per second instead of ~4,500 at a 30s cap, but this design still wouldn't carry that. Each attempt is two writes and every write rewrites the whole JSON file (~35MB at 100k bookings) under the lock; the worker sends 8 at a time with a 3s timeout; and the due list comes from scanning every booking in map order, so a new booking can wait behind a backlog of dead phones. In order of impact: a real database with an index on the next attempt and batched claims (`SELECT … FOR UPDATE SKIP LOCKED`) so several workers can run; first attempts kept apart from retries so new bookings never queue behind them; much higher send concurrency; and a push provider (FCM/APNs) that stores and forwards, so the server isn't the one retrying dead phones at all.
@@ -234,6 +251,7 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 | Asked to use the review agents and the feature flow | Independent reviews on every diff |
 | "Is all this logic in `cmd/guest-device/main.go` needed?" / "Why not the same server?" | Trimmed flag handling; kept the phone as a separate process so "unreachable" and independent restarts are real |
 | "A push days after registering, when they already know it's confirmed, is confusing" | Kept eventual delivery as the brief asks; documented email + in-app booking + push expiry as the production design |
+| "With the code, anyone can see the booking" → I chose to document auth per actor and build a per-IP limit on unknown codes, and reviewed the result | Auth table in NOT BUILT; `429` after 10 unknown codes a minute |
 | "Do we have idempotency keys?" | Found that a reused `reservationId` for another guest returned a silent `200`; now `409 Conflict` |
 | "Can't the backoff get huge if they're offline a long time?" → "what if 100k users are retrying?" → "what if the device is registered but had no connection for a long time?" | Worked out the load numbers; designed the slow "waiting for device" phase plus re-registration as the sign of life. I set the acceptance test: back online after 10 minutes → confirmation right away. |
 
@@ -251,7 +269,7 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 
 ### How I verified it
 
-- `go test -race` on every change; 59 tests (86 with subtests), timing-sensitive packages re-run 5–10 times to rule out flakiness.
+- `go test -race` on every change; 62 tests (89 with subtests), timing-sensitive packages re-run 5–10 times to rule out flakiness.
 - `testing/synctest` (virtual clock) to test minutes of retries deterministically.
 - End-to-end tests with a real server and real devices over HTTP: lost acks plus a device that starts offline (each guest ends with exactly one notification, and `GET /{code}` shows `delivered` with a masked contact), and a phone that is offline past the fast phase, reconnects and gets its confirmation within about a second.
 - Manual runs of the binaries with chaos flags.
@@ -267,6 +285,7 @@ I didn't read every line the AI wrote with the same care. What I did:
 - **The delivery guarantee.** Questioned whether two sends could overlap and whether the guest really sees only one notification; that is what led to the device inbox and the end-to-end test. I went through how offline delivery and dedup are tested.
 - **Retry behaviour.** Questioned the backoff for long outages and at 100k offline guests, and set the acceptance test for reconnecting after 10 minutes.
 - **Production-readiness of details.** Flagged a global device URL as not production code; questioned whether all the logic in `cmd/guest-device/main.go` was needed and why the phone runs as a separate process; asked about idempotency keys, which surfaced the silent `200` for a reservation reused by another guest (now `409`).
+- **Auth and the `GET /{code}` limit.** I decided the scope (document auth per actor, build only the per-IP limit), and reviewed the limiter and its tests.
 - **This README**, against the brief's requirements.
 
 What I relied on the review agents and the tests for, rather than reading line by line: the test files, the JSON persistence details (temp file + `fsync` + `rename`), and the device simulator internals.

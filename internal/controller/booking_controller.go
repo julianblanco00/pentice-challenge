@@ -3,7 +3,10 @@ package controller
 import (
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,12 +21,13 @@ const (
 )
 
 type BookingController struct {
-	svc *service.BookingService
-	log *slog.Logger
+	svc    *service.BookingService
+	misses *MissLimiter
+	log    *slog.Logger
 }
 
-func NewBookingController(svc *service.BookingService, log *slog.Logger) *BookingController {
-	return &BookingController{svc: svc, log: log}
+func NewBookingController(svc *service.BookingService, misses *MissLimiter, log *slog.Logger) *BookingController {
+	return &BookingController{svc: svc, misses: misses, log: log}
 }
 
 type createBookingRequest struct {
@@ -101,6 +105,12 @@ type bookingView struct {
 }
 
 func (c *BookingController) Get(w http.ResponseWriter, r *http.Request) {
+	client := clientIP(r)
+	if wait, blocked := c.misses.Blocked(client); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "too many unknown codes, retry later")
+		return
+	}
 	code := domain.NormalizeCode(r.PathValue("code"))
 	if !domain.ValidCode(code) {
 		writeError(w, http.StatusBadRequest, "invalid confirmation code")
@@ -109,6 +119,7 @@ func (c *BookingController) Get(w http.ResponseWriter, r *http.Request) {
 	b, err := c.svc.FindByCode(r.Context(), code)
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
+		c.misses.Miss(client)
 		writeError(w, http.StatusNotFound, "unknown confirmation code")
 	case err != nil:
 		c.log.Error("get booking failed", "err", err)
@@ -122,4 +133,18 @@ func (c *BookingController) Get(w http.ResponseWriter, r *http.Request) {
 			Delivery:      deliveryView{Status: b.Delivery.Status, DeliveredAt: b.Delivery.DeliveredAt},
 		})
 	}
+}
+
+// clientIP keys a client by its connection address (X-Forwarded-For is spoofable without a trusted-proxy list).
+// IPv6 is keyed by /64, since one host can rotate through a whole /64.
+func clientIP(r *http.Request) string {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	addr := ap.Addr().Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
 }

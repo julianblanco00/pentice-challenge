@@ -37,7 +37,7 @@ func New(ctx context.Context, p storage.Persister, cfg service.DeliveryConfig, l
 
 	return &App{
 		Handler: controller.NewRouter(
-			controller.NewBookingController(bookings, log),
+			controller.NewBookingController(bookings, controller.NewMissLimiter(10, time.Minute, time.Now), log),
 			controller.NewDeliveryController(deliveries, log),
 			controller.NewDeviceController(devices, log),
 		),
