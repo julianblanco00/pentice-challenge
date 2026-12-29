@@ -29,7 +29,8 @@ type CreateBookingInput struct {
 	Guest         string
 }
 
-// Create is idempotent per reservation: a repeated call returns the existing booking with created=false.
+// Create is idempotent per reservation: a repeated call returns the existing booking with created=false,
+// or domain.ErrReservationConflict if it names another guest.
 func (s *BookingService) Create(ctx context.Context, in CreateBookingInput) (domain.Booking, bool, error) {
 	for range maxCodeAttempts {
 		code, err := s.newCode()
@@ -57,6 +58,9 @@ func (s *BookingService) Create(ctx context.Context, in CreateBookingInput) (dom
 			existing, err := s.repo.FindByReservation(ctx, in.ReservationID)
 			if err != nil {
 				return domain.Booking{}, false, fmt.Errorf("load existing booking: %w", err)
+			}
+			if domain.GuestKey(existing.Guest) != domain.GuestKey(in.Guest) {
+				return domain.Booking{}, false, domain.ErrReservationConflict
 			}
 			return existing, false, nil
 		default:

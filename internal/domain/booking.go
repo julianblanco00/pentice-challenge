@@ -42,10 +42,11 @@ func (b Booking) Confirmation() Confirmation {
 }
 
 var (
-	ErrCodeTaken          = errors.New("confirmation code already in use")
-	ErrReservationExists  = errors.New("reservation already booked")
-	ErrNotFound           = errors.New("booking not found")
-	ErrCodeSpaceExhausted = errors.New("could not generate a unique confirmation code")
+	ErrCodeTaken           = errors.New("confirmation code already in use")
+	ErrReservationExists   = errors.New("reservation already booked")
+	ErrReservationConflict = errors.New("reservation already booked for another guest")
+	ErrNotFound            = errors.New("booking not found")
+	ErrCodeSpaceExhausted  = errors.New("could not generate a unique confirmation code")
 )
 
 func (d Delivery) Due(now time.Time) bool {

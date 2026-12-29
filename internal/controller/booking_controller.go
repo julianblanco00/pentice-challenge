@@ -69,6 +69,9 @@ func (c *BookingController) Create(w http.ResponseWriter, r *http.Request) {
 		c.log.Error("code space exhausted", "reservationId", req.ReservationID)
 		writeError(w, http.StatusServiceUnavailable, "could not allocate a confirmation code, retry later")
 		return
+	case errors.Is(err, domain.ErrReservationConflict):
+		writeError(w, http.StatusConflict, "reservationId is already booked for another guest")
+		return
 	case err != nil:
 		c.log.Error("create booking failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")

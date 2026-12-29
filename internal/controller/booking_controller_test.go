@@ -71,6 +71,19 @@ func TestCreateBooking(t *testing.T) {
 	}
 }
 
+func TestCreateBookingWithSameReservationForAnotherGuestConflicts(t *testing.T) {
+	srv := newServer(t)
+	if status, resp := post(t, srv, `{"reservationId":"R1","guest":"ana@example.com"}`); status != http.StatusCreated {
+		t.Fatalf("first POST: status %d, body %s", status, resp)
+	}
+	if status, resp := post(t, srv, `{"reservationId":"R1","guest":"bob@example.com"}`); status != http.StatusConflict {
+		t.Fatalf("other guest: want 409, got %d (%s)", status, resp)
+	}
+	if status, resp := post(t, srv, `{"reservationId":"R1","guest":" ANA@example.com "}`); status != http.StatusOK {
+		t.Fatalf("same guest written differently: want 200, got %d (%s)", status, resp)
+	}
+}
+
 func TestCreateBookingRejectsBadInput(t *testing.T) {
 	srv := newServer(t)
 	for _, body := range []string{
