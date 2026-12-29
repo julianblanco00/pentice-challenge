@@ -1,0 +1,47 @@
+// Package app wires every layer together. Used by cmd/server and by the end-to-end tests.
+package app
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"pentice-booking/internal/controller"
+	"pentice-booking/internal/domain"
+	"pentice-booking/internal/notifier"
+	"pentice-booking/internal/repository"
+	"pentice-booking/internal/service"
+	"pentice-booking/internal/storage"
+)
+
+type App struct {
+	Handler    http.Handler
+	Deliveries *service.DeliveryService
+	Bookings   *repository.BookingRepository
+}
+
+func New(ctx context.Context, p storage.Persister, cfg service.DeliveryConfig, log *slog.Logger) (*App, error) {
+	bookingRepo, err := repository.OpenBookingRepository(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	deviceRepo, err := repository.OpenDeviceRepository(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+
+	deliveries := service.NewDeliveryService(bookingRepo, deviceRepo, notifier.NewWebhook(), cfg, log, time.Now)
+	bookings := service.NewBookingService(bookingRepo, domain.RandomCode, time.Now, deliveries.Wake)
+	devices := service.NewDeviceService(deviceRepo, time.Now)
+
+	return &App{
+		Handler: controller.NewRouter(
+			controller.NewBookingController(bookings, log),
+			controller.NewDeliveryController(deliveries, log),
+			controller.NewDeviceController(devices, log),
+		),
+		Deliveries: deliveries,
+		Bookings:   bookingRepo,
+	}, nil
+}

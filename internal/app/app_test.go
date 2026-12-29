@@ -1,0 +1,120 @@
+package app_test
+
+import (
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"pentice-booking/internal/app"
+	"pentice-booking/internal/device"
+	"pentice-booking/internal/domain"
+	"pentice-booking/internal/service"
+	"pentice-booking/internal/storage"
+)
+
+var fastRetries = service.DeliveryConfig{
+	PollInterval: 10 * time.Millisecond,
+	SendTimeout:  200 * time.Millisecond,
+	BaseBackoff:  20 * time.Millisecond,
+	MaxBackoff:   100 * time.Millisecond,
+	Concurrency:  4,
+}
+
+type phone struct {
+	dev   *device.Device
+	inbox *device.Inbox
+	url   string
+}
+
+func startPhone(t *testing.T, serverURL string, dropAck func() bool) phone {
+	t.Helper()
+	inbox, err := device.OpenInbox(t.Context(), storage.NewMemoryPersister())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := device.New(inbox, device.HTTPAcker(serverURL), dropAck, slog.New(slog.DiscardHandler))
+	srv := httptest.NewServer(dev.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		dev.Close()
+	})
+	return phone{dev: dev, inbox: inbox, url: srv.URL + "/notifications"}
+}
+
+// dropFirst loses the first n acks.
+func dropFirst(n int32) func() bool {
+	var calls atomic.Int32
+	return func() bool { return calls.Add(1) <= n }
+}
+
+// The guest must see exactly one notification even though the server sends several times.
+func TestGuestSeesOneNotificationDespiteRetries(t *testing.T) {
+	a, err := app.New(t.Context(), storage.NewMemoryPersister(), fastRetries, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(a.Handler)
+	t.Cleanup(server.Close)
+	go a.Deliveries.Run(t.Context())
+
+	ana := startPhone(t, server.URL, dropFirst(2))
+	bob := startPhone(t, server.URL, nil)
+	bob.dev.SetOnline(false)
+	for guest, p := range map[string]phone{"ana@example.com": ana, "bob@example.com": bob} {
+		if err := device.Register(t.Context(), server.URL, guest, p.url); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, body := range []string{
+		`{"reservationId":"R1","guest":"ana@example.com"}`,
+		`{"reservationId":"R2","guest":"bob@example.com"}`,
+	} {
+		resp, err := http.Post(server.URL+"/bookings", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	time.Sleep(300 * time.Millisecond) // bob misses a few attempts while offline
+	bob.dev.SetOnline(true)
+
+	anas := waitDelivered(t, a, "R1")
+	bobs := waitDelivered(t, a, "R2")
+
+	if anas.Delivery.Attempts < 3 {
+		t.Errorf("ana: want >=3 attempts (2 acks lost), got %d", anas.Delivery.Attempts)
+	}
+	if bobs.Delivery.Attempts < 2 {
+		t.Errorf("bob: want >=2 attempts (started offline), got %d", bobs.Delivery.Attempts)
+	}
+	assertInbox(t, "ana", ana, anas.Code)
+	assertInbox(t, "bob", bob, bobs.Code)
+}
+
+func waitDelivered(t *testing.T, a *app.App, reservationID string) domain.Booking {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		b, err := a.Bookings.FindByReservation(t.Context(), reservationID)
+		if err == nil && b.Delivery.Status == domain.DeliveryDelivered {
+			return b
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s was never delivered", reservationID)
+	return domain.Booking{}
+}
+
+func assertInbox(t *testing.T, name string, p phone, wantCode string) {
+	t.Helper()
+	list := p.inbox.List()
+	if len(list) != 1 || list[0].Confirmation.Code != wantCode {
+		t.Fatalf("%s's inbox: want exactly 1 notification with %s, got %+v", name, wantCode, list)
+	}
+}
