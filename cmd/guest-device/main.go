@@ -35,35 +35,48 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil)).With("guest", *guest)
-	if err := run(log, *guest, *addr, *endpoint, *serverURL, *dataDir, *offlineFor, *ackDropRate); err != nil {
+	cfg := config{guest: *guest, addr: *addr, endpoint: *endpoint, serverURL: *serverURL, dataDir: *dataDir, offlineFor: *offlineFor, ackDropRate: *ackDropRate}
+	if err := run(log, cfg); err != nil {
 		log.Error("device stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, guest, addr, endpoint, serverURL, dataDir string, offlineFor time.Duration, ackDropRate float64) error {
+type config struct {
+	guest, addr, endpoint, serverURL, dataDir string
+	offlineFor                                time.Duration
+	ackDropRate                               float64
+}
+
+func run(log *slog.Logger, cfg config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	inbox, err := device.OpenInbox(ctx, storage.NewFilePersister(dataDir))
+	inbox, err := device.OpenInbox(ctx, storage.NewFilePersister(cfg.dataDir))
 	if err != nil {
 		return err
 	}
-	dropAck := func() bool { return rand.Float64() < ackDropRate }
-	dev := device.New(inbox, device.HTTPAcker(serverURL), dropAck, log)
+	ack := device.HTTPAcker(cfg.serverURL)
+	lossy := func(ctx context.Context, code string) error {
+		if rand.Float64() < cfg.ackDropRate {
+			return errors.New("ack lost (simulated)")
+		}
+		return ack(ctx, code)
+	}
+	dev := device.New(inbox, lossy, log)
 	defer dev.Close()
 
-	if offlineFor > 0 {
+	if cfg.offlineFor > 0 {
 		dev.SetOnline(false)
-		time.AfterFunc(offlineFor, func() { dev.SetOnline(true) })
+		time.AfterFunc(cfg.offlineFor, func() { dev.SetOnline(true) })
 	}
 
-	go registerUntilDone(ctx, log, serverURL, guest, endpoint)
+	go registerUntilDone(ctx, log, cfg.serverURL, cfg.guest, cfg.endpoint)
 
-	srv := &http.Server{Addr: addr, Handler: dev.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: cfg.addr, Handler: dev.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("guest device listening", "addr", addr, "server", serverURL, "offlineFor", offlineFor, "ackDropRate", ackDropRate)
+		log.Info("guest device listening", "addr", cfg.addr, "server", cfg.serverURL, "offlineFor", cfg.offlineFor, "ackDropRate", cfg.ackDropRate)
 		errCh <- srv.ListenAndServe()
 	}()
 

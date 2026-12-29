@@ -30,7 +30,7 @@ func (a *ackRecorder) ack(_ context.Context, code string) error {
 func newDevice(t *testing.T) (*device.Device, *httptest.Server, *ackRecorder) {
 	t.Helper()
 	acks := &ackRecorder{}
-	dev := device.New(openInbox(t, storage.NewMemoryPersister()), acks.ack, nil, slog.New(slog.DiscardHandler))
+	dev := device.New(openInbox(t, storage.NewMemoryPersister()), acks.ack, slog.New(slog.DiscardHandler))
 	srv := httptest.NewServer(dev.Handler())
 	t.Cleanup(srv.Close)
 	return dev, srv, acks

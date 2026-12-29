@@ -1,6 +1,8 @@
 package app_test
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +38,17 @@ func startPhone(t *testing.T, serverURL string, dropAck func() bool) phone {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev := device.New(inbox, device.HTTPAcker(serverURL), dropAck, slog.New(slog.DiscardHandler))
+	ack := device.HTTPAcker(serverURL)
+	if dropAck != nil {
+		real := ack
+		ack = func(ctx context.Context, code string) error {
+			if dropAck() {
+				return errors.New("ack lost (simulated)")
+			}
+			return real(ctx, code)
+		}
+	}
+	dev := device.New(inbox, ack, slog.New(slog.DiscardHandler))
 	srv := httptest.NewServer(dev.Handler())
 	t.Cleanup(func() {
 		srv.Close()

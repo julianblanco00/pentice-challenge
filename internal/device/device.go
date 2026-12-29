@@ -18,16 +18,15 @@ import (
 type Acker func(ctx context.Context, code string) error
 
 type Device struct {
-	inbox   *Inbox
-	ack     Acker
-	dropAck func() bool // chaos: simulate the ack getting lost
-	log     *slog.Logger
-	online  atomic.Bool
-	acks    sync.WaitGroup
+	inbox  *Inbox
+	ack    Acker
+	log    *slog.Logger
+	online atomic.Bool
+	acks   sync.WaitGroup
 }
 
-func New(inbox *Inbox, ack Acker, dropAck func() bool, log *slog.Logger) *Device {
-	d := &Device{inbox: inbox, ack: ack, dropAck: dropAck, log: log}
+func New(inbox *Inbox, ack Acker, log *slog.Logger) *Device {
+	d := &Device{inbox: inbox, ack: ack, log: log}
 	d.online.Store(true)
 	return d
 }
@@ -77,10 +76,6 @@ func (d *Device) receive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Device) sendAck(code string) {
-	if d.dropAck != nil && d.dropAck() {
-		d.log.Warn("ack lost (simulated)", "code", code)
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := d.ack(ctx, code); err != nil {
@@ -108,21 +103,8 @@ func dropConnection(w http.ResponseWriter) {
 
 // HTTPAcker acks by calling the booking server.
 func HTTPAcker(serverURL string) Acker {
-	client := &http.Client{}
 	return func(ctx context.Context, code string) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL+"/deliveries/"+code+"/ack", nil)
-		if err != nil {
-			return err
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("server responded %s", resp.Status)
-		}
-		return nil
+		return callServer(ctx, http.MethodPost, serverURL+"/deliveries/"+code+"/ack", nil)
 	}
 }
 
@@ -132,11 +114,17 @@ func Register(ctx context.Context, serverURL, guest, endpoint string) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, serverURL+"/devices", bytes.NewReader(body))
+	return callServer(ctx, http.MethodPut, serverURL+"/devices", body)
+}
+
+func callServer(ctx context.Context, method, target string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err

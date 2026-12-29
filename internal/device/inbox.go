@@ -3,8 +3,8 @@ package device
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -30,14 +30,8 @@ type Inbox struct {
 
 func OpenInbox(ctx context.Context, p storage.Persister) (*Inbox, error) {
 	in := &Inbox{persister: p, byCode: map[string]Notification{}}
-	data, err := p.Load(ctx, inboxTable)
-	if err != nil {
+	if err := storage.LoadJSON(ctx, p, inboxTable, &in.byCode); err != nil {
 		return nil, fmt.Errorf("load inbox: %w", err)
-	}
-	if data != nil {
-		if err := json.Unmarshal(data, &in.byCode); err != nil {
-			return nil, fmt.Errorf("decode inbox: %w", err)
-		}
 	}
 	return in, nil
 }
@@ -51,15 +45,12 @@ func (in *Inbox) Receive(ctx context.Context, c domain.Confirmation, now time.Ti
 	if _, seen := in.byCode[c.Code]; seen {
 		return false, nil
 	}
-	in.byCode[c.Code] = Notification{Confirmation: c, ReceivedAt: now.UTC()}
-	data, err := json.MarshalIndent(in.byCode, "", "  ")
-	if err == nil {
-		err = in.persister.Save(ctx, inboxTable, data)
-	}
-	if err != nil {
-		delete(in.byCode, c.Code)
+	next := maps.Clone(in.byCode)
+	next[c.Code] = Notification{Confirmation: c, ReceivedAt: now.UTC()}
+	if err := storage.SaveJSON(ctx, in.persister, inboxTable, next); err != nil {
 		return false, fmt.Errorf("save inbox: %w", err)
 	}
+	in.byCode = next
 	return true, nil
 }
 
@@ -67,10 +58,9 @@ func (in *Inbox) Receive(ctx context.Context, c domain.Confirmation, now time.Ti
 func (in *Inbox) List() []Notification {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	list := make([]Notification, 0, len(in.byCode))
-	for _, n := range in.byCode {
-		list = append(list, n)
+	list := slices.SortedFunc(maps.Values(in.byCode), func(a, b Notification) int { return a.ReceivedAt.Compare(b.ReceivedAt) })
+	if list == nil {
+		list = []Notification{} // encode as [] rather than null
 	}
-	slices.SortFunc(list, func(a, b Notification) int { return a.ReceivedAt.Compare(b.ReceivedAt) })
 	return list
 }
