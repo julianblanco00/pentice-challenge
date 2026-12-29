@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"sync"
@@ -87,10 +86,10 @@ func (s *DeliveryService) dispatchDue(ctx context.Context, wg *sync.WaitGroup, s
 		case <-ctx.Done():
 			return
 		}
-		claimed, err := s.claim(ctx, b.ReservationID)
-		if err != nil {
+		claimed, ok, err := s.claim(ctx, b.ReservationID)
+		if err != nil || !ok {
 			<-slots
-			if !errors.Is(err, errNotDue) {
+			if err != nil {
 				s.log.Error("claim delivery", "reservationId", b.ReservationID, "err", err)
 			}
 			continue
@@ -102,19 +101,17 @@ func (s *DeliveryService) dispatchDue(ctx context.Context, wg *sync.WaitGroup, s
 	}
 }
 
-var errNotDue = errors.New("delivery not due")
-
-// claim schedules the next attempt before sending, so a crash mid-send still leaves
-// a retry scheduled. Scheduling past SendTimeout means two sends of one booking never overlap.
-func (s *DeliveryService) claim(ctx context.Context, reservationID string) (domain.Booking, error) {
-	return s.repo.Update(ctx, reservationID, func(b *domain.Booking) error {
+// claim leases the booking before sending: the lease outlasts the send timeout plus
+// recording its result, so sends of one booking never overlap and a crash mid-send still retries.
+func (s *DeliveryService) claim(ctx context.Context, reservationID string) (domain.Booking, bool, error) {
+	return s.repo.Update(ctx, reservationID, func(b *domain.Booking) bool {
 		now := s.now().UTC()
-		if b.Delivery.Status != domain.DeliveryPending || b.Delivery.NextAttemptAt.After(now) {
-			return errNotDue
+		if !b.Delivery.Due(now) {
+			return false
 		}
 		b.Delivery.Attempts++
-		b.Delivery.NextAttemptAt = now.Add(s.cfg.SendTimeout + s.backoff(b.Delivery.Attempts))
-		return nil
+		b.Delivery.NextAttemptAt = now.Add(2 * s.cfg.SendTimeout)
+		return true
 	})
 }
 
@@ -127,27 +124,26 @@ func (s *DeliveryService) send(ctx context.Context, b domain.Booking) {
 		sendErr = s.notifier.Notify(sendCtx, device.Endpoint, b.Confirmation())
 	}
 
-	log := s.log.With("reservationId", b.ReservationID, "attempt", b.Delivery.Attempts, "nextAttemptAt", b.Delivery.NextAttemptAt)
+	lastError, level, msg := "", slog.LevelInfo, "confirmation sent, awaiting ack"
 	if sendErr != nil {
-		log.Warn("delivery attempt failed", "err", sendErr)
-	} else {
-		log.Info("confirmation sent, awaiting ack")
+		lastError, level, msg = sendErr.Error(), slog.LevelWarn, "delivery attempt failed"
 	}
-
-	lastError := ""
-	if sendErr != nil {
-		lastError = sendErr.Error()
-	}
-	_, err := s.repo.Update(context.WithoutCancel(ctx), b.ReservationID, func(cur *domain.Booking) error {
+	updated, ok, err := s.repo.Update(context.WithoutCancel(ctx), b.ReservationID, func(cur *domain.Booking) bool {
 		if cur.Delivery.Status != domain.DeliveryPending {
-			return errNotDue // acked meanwhile: nothing to record
+			return false // acked meanwhile: nothing to record
 		}
+		cur.Delivery.NextAttemptAt = s.now().UTC().Add(s.backoff(cur.Delivery.Attempts))
 		cur.Delivery.LastError = lastError
-		return nil
+		return true
 	})
-	if err != nil && !errors.Is(err, errNotDue) {
+	log := s.log.With("reservationId", b.ReservationID, "attempt", b.Delivery.Attempts)
+	if err != nil {
 		log.Error("record delivery attempt", "err", err)
 	}
+	if ok {
+		log = log.With("nextAttemptAt", updated.Delivery.NextAttemptAt)
+	}
+	log.Log(ctx, level, msg, "err", sendErr)
 }
 
 // backoff is exponential with jitter, capped at MaxBackoff. Jitter spreads retries
@@ -162,27 +158,11 @@ func (s *DeliveryService) backoff(attempt int) time.Duration {
 
 // Ack marks the confirmation as delivered. Repeated acks are accepted and change nothing.
 func (s *DeliveryService) Ack(ctx context.Context, code string) error {
-	b, err := s.repo.FindByCode(ctx, code)
-	if err != nil {
-		return err
-	}
-	_, err = s.repo.Update(ctx, b.ReservationID, func(cur *domain.Booking) error {
-		if cur.Delivery.Status == domain.DeliveryDelivered {
-			return errAlreadyDelivered
-		}
-		now := s.now().UTC()
-		cur.Delivery.Status = domain.DeliveryDelivered
-		cur.Delivery.DeliveredAt = &now
-		cur.Delivery.LastError = ""
-		return nil
+	b, changed, err := s.repo.UpdateByCode(ctx, code, func(b *domain.Booking) bool {
+		return b.Delivery.MarkDelivered(s.now().UTC())
 	})
-	if errors.Is(err, errAlreadyDelivered) {
-		return nil
-	}
-	if err == nil {
+	if err == nil && changed {
 		s.log.Info("confirmation acknowledged", "reservationId", b.ReservationID, "attempts", b.Delivery.Attempts)
 	}
 	return err
 }
-
-var errAlreadyDelivered = errors.New("already delivered")

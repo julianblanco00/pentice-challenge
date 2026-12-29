@@ -229,6 +229,34 @@ func TestSendsToOneDeviceNeverOverlap(t *testing.T) {
 	})
 }
 
+func TestLeaseThenBackoffTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		device := &fakeDevice{delay: time.Hour}
+		h := newHarness(t, storage.NewMemoryPersister(), device, true)
+		h.startWorker(t)
+		claimedAt := time.Now()
+		h.book(t, "R1", ana)
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if d := h.delivery(t, "R1"); !d.NextAttemptAt.Equal(claimedAt.Add(2 * testConfig.SendTimeout)) {
+			t.Fatalf("lease: nextAttemptAt=%v, claimed at %v", d.NextAttemptAt, claimedAt)
+		}
+
+		time.Sleep(testConfig.SendTimeout - time.Second)
+		synctest.Wait()
+		now := time.Now()
+		d := h.delivery(t, "R1")
+		if d.Attempts != 1 || d.LastError == "" {
+			t.Fatalf("send did not time out and record: %+v", d)
+		}
+		lo, hi := now.Add(testConfig.BaseBackoff/2), now.Add(testConfig.BaseBackoff)
+		if d.NextAttemptAt.Before(lo) || d.NextAttemptAt.After(hi) {
+			t.Fatalf("backoff: nextAttemptAt=%v, want within [%v, %v]", d.NextAttemptAt, lo, hi)
+		}
+	})
+}
+
 func TestEachGuestGetsTheirOwnDevice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		device := &fakeDevice{}

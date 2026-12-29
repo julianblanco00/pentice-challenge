@@ -44,7 +44,7 @@ type failingPersister struct{ storage.Persister }
 
 func (failingPersister) Save(context.Context, string, []byte) error { return errors.New("disk full") }
 
-func TestRollsBackFailedSave(t *testing.T) {
+func TestFailedCreateKeepsPreviousState(t *testing.T) {
 	ctx := t.Context()
 	repo := openRepo(t, failingPersister{storage.NewMemoryPersister()})
 	if err := repo.Create(ctx, domain.Booking{Code: "aaaaa", ReservationID: "R1"}); err == nil {
@@ -101,29 +101,28 @@ func TestUpdateAndListDue(t *testing.T) {
 		t.Fatalf("due: %+v %v", due, err)
 	}
 
-	if _, err := repo.Update(ctx, "due", func(b *domain.Booking) error {
+	if _, changed, err := repo.Update(ctx, "due", func(b *domain.Booking) bool {
 		b.Delivery.Status = domain.DeliveryDelivered
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+		return true
+	}); err != nil || !changed {
+		t.Fatalf("update: %v %v", changed, err)
 	}
 	if due, _ := repo.ListDueDeliveries(ctx, now); len(due) != 0 {
 		t.Fatalf("delivered booking still due: %+v", due)
 	}
 
-	abort := errors.New("abort")
-	if _, err := repo.Update(ctx, "later", func(b *domain.Booking) error {
+	if _, changed, err := repo.Update(ctx, "later", func(b *domain.Booking) bool {
 		b.Delivery.Attempts = 99
-		return abort
-	}); !errors.Is(err, abort) {
-		t.Fatalf("want abort, got %v", err)
+		return false
+	}); err != nil || changed {
+		t.Fatalf("want no change and no error, got %v %v", changed, err)
 	}
 	if b, _ := repo.FindByReservation(ctx, "later"); b.Delivery.Attempts != 0 {
 		t.Fatal("aborted update was applied")
 	}
 }
 
-func TestUpdateRollsBackFailedSave(t *testing.T) {
+func TestFailedUpdateKeepsPreviousState(t *testing.T) {
 	ctx := t.Context()
 	p := &toggledPersister{Persister: storage.NewMemoryPersister()}
 	repo := openRepo(t, p)
@@ -131,14 +130,35 @@ func TestUpdateRollsBackFailedSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.fail = true
-	if _, err := repo.Update(ctx, "R1", func(b *domain.Booking) error {
+	if _, _, err := repo.Update(ctx, "R1", func(b *domain.Booking) bool {
 		b.Delivery.Attempts = 1
-		return nil
+		return true
 	}); err == nil {
 		t.Fatal("want save error")
 	}
 	if b, _ := repo.FindByReservation(ctx, "R1"); b.Delivery.Attempts != 0 {
 		t.Fatal("failed update kept in memory")
+	}
+}
+
+func TestUpdateByCode(t *testing.T) {
+	ctx := t.Context()
+	repo := openRepo(t, storage.NewMemoryPersister())
+	if err := repo.Create(ctx, domain.Booking{Code: "aaaaa", ReservationID: "R1"}); err != nil {
+		t.Fatal(err)
+	}
+	b, changed, err := repo.UpdateByCode(ctx, "aaaaa", func(b *domain.Booking) bool {
+		b.Delivery.Attempts = 3
+		return true
+	})
+	if err != nil || !changed || b.Delivery.Attempts != 3 {
+		t.Fatalf("update: %+v %v %v", b, changed, err)
+	}
+	if got, _ := repo.FindByReservation(ctx, "R1"); got.Delivery.Attempts != 3 {
+		t.Fatal("update by code not stored")
+	}
+	if _, _, err := repo.UpdateByCode(ctx, "zzzzz", func(*domain.Booking) bool { return true }); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 }
 

@@ -2,8 +2,8 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"sync"
 
 	"pentice-booking/internal/domain"
@@ -21,14 +21,8 @@ type DeviceRepository struct {
 
 func OpenDeviceRepository(ctx context.Context, p storage.Persister) (*DeviceRepository, error) {
 	r := &DeviceRepository{persister: p, byGuest: map[string]domain.Device{}}
-	data, err := p.Load(ctx, devicesTable)
-	if err != nil {
+	if err := storage.LoadJSON(ctx, p, devicesTable, &r.byGuest); err != nil {
 		return nil, fmt.Errorf("load devices: %w", err)
-	}
-	if data != nil {
-		if err := json.Unmarshal(data, &r.byGuest); err != nil {
-			return nil, fmt.Errorf("decode devices: %w", err)
-		}
 	}
 	return r, nil
 }
@@ -41,22 +35,12 @@ func (r *DeviceRepository) Save(ctx context.Context, d domain.Device) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	key := domain.GuestKey(d.Guest)
-	old, had := r.byGuest[key]
-	r.byGuest[key] = d
-
-	data, err := json.MarshalIndent(r.byGuest, "", "  ")
-	if err == nil {
-		err = r.persister.Save(ctx, devicesTable, data)
-	}
-	if err != nil {
-		if had {
-			r.byGuest[key] = old
-		} else {
-			delete(r.byGuest, key)
-		}
+	next := maps.Clone(r.byGuest)
+	next[domain.GuestKey(d.Guest)] = d
+	if err := storage.SaveJSON(ctx, r.persister, devicesTable, next); err != nil {
 		return fmt.Errorf("save devices: %w", err)
 	}
+	r.byGuest = next
 	return nil
 }
 

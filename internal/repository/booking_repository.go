@@ -2,9 +2,8 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -30,14 +29,8 @@ func OpenBookingRepository(ctx context.Context, p storage.Persister) (*BookingRe
 		byReservation: map[string]domain.Booking{},
 		byCode:        map[string]string{},
 	}
-	data, err := p.Load(ctx, bookingsTable)
-	if err != nil {
+	if err := storage.LoadJSON(ctx, p, bookingsTable, &r.byReservation); err != nil {
 		return nil, fmt.Errorf("load bookings: %w", err)
-	}
-	if data != nil {
-		if err := json.Unmarshal(data, &r.byReservation); err != nil {
-			return nil, fmt.Errorf("decode bookings: %w", err)
-		}
 	}
 	for id, b := range r.byReservation {
 		r.byCode[b.Code] = id
@@ -59,11 +52,12 @@ func (r *BookingRepository) Create(ctx context.Context, b domain.Booking) error 
 		return domain.ErrCodeTaken
 	}
 
-	r.byReservation[b.ReservationID] = b
-	if err := r.saveLocked(ctx); err != nil {
-		delete(r.byReservation, b.ReservationID)
+	next := maps.Clone(r.byReservation)
+	next[b.ReservationID] = b
+	if err := r.save(ctx, next); err != nil {
 		return err
 	}
+	r.byReservation = next
 	r.byCode[b.Code] = b.ReservationID
 	return nil
 }
@@ -94,32 +88,43 @@ func (r *BookingRepository) FindByReservation(ctx context.Context, reservationID
 	return b, nil
 }
 
-// Update applies fn to a copy of the booking and saves it. If fn returns an error nothing is saved.
-func (r *BookingRepository) Update(ctx context.Context, reservationID string, fn func(*domain.Booking) error) (domain.Booking, error) {
+// Update applies fn to a copy of the booking and saves it. If fn returns false nothing is saved.
+func (r *BookingRepository) Update(ctx context.Context, reservationID string, fn func(*domain.Booking) bool) (domain.Booking, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.updateLocked(ctx, reservationID, fn)
+}
 
-	if err := ctx.Err(); err != nil {
-		return domain.Booking{}, err
-	}
-	old, ok := r.byReservation[reservationID]
+// UpdateByCode is Update addressed by confirmation code, under a single lock.
+func (r *BookingRepository) UpdateByCode(ctx context.Context, code string, fn func(*domain.Booking) bool) (domain.Booking, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, ok := r.byCode[code]
 	if !ok {
-		return domain.Booking{}, domain.ErrNotFound
+		return domain.Booking{}, false, domain.ErrNotFound
 	}
-	updated := old
-	if err := fn(&updated); err != nil {
-		return domain.Booking{}, err
-	}
-	if updated.Code != old.Code || updated.ReservationID != old.ReservationID {
-		return domain.Booking{}, errors.New("update must not change code or reservationId")
-	}
+	return r.updateLocked(ctx, id, fn)
+}
 
-	r.byReservation[reservationID] = updated
-	if err := r.saveLocked(ctx); err != nil {
-		r.byReservation[reservationID] = old
-		return domain.Booking{}, err
+func (r *BookingRepository) updateLocked(ctx context.Context, reservationID string, fn func(*domain.Booking) bool) (domain.Booking, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Booking{}, false, err
 	}
-	return updated, nil
+	orig, ok := r.byReservation[reservationID]
+	if !ok {
+		return domain.Booking{}, false, domain.ErrNotFound
+	}
+	b := orig
+	if !fn(&b) {
+		return orig, false, nil
+	}
+	next := maps.Clone(r.byReservation)
+	next[reservationID] = b
+	if err := r.save(ctx, next); err != nil {
+		return domain.Booking{}, false, err
+	}
+	r.byReservation = next
+	return b, true, nil
 }
 
 // ListDueDeliveries returns pending deliveries whose next attempt is at or before now.
@@ -131,19 +136,15 @@ func (r *BookingRepository) ListDueDeliveries(ctx context.Context, now time.Time
 	defer r.mu.RUnlock()
 	var due []domain.Booking
 	for _, b := range r.byReservation {
-		if b.Delivery.Status == domain.DeliveryPending && !b.Delivery.NextAttemptAt.After(now) {
+		if b.Delivery.Due(now) {
 			due = append(due, b)
 		}
 	}
 	return due, nil
 }
 
-func (r *BookingRepository) saveLocked(ctx context.Context) error {
-	data, err := json.MarshalIndent(r.byReservation, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode bookings: %w", err)
-	}
-	if err := r.persister.Save(ctx, bookingsTable, data); err != nil {
+func (r *BookingRepository) save(ctx context.Context, m map[string]domain.Booking) error {
+	if err := storage.SaveJSON(ctx, r.persister, bookingsTable, m); err != nil {
 		return fmt.Errorf("save bookings: %w", err)
 	}
 	return nil
