@@ -33,11 +33,13 @@ func run(log *slog.Logger) error {
 	defer stop()
 
 	a, err := app.New(ctx, storage.NewFilePersister(dataDir), service.DeliveryConfig{
-		PollInterval: time.Second,
-		SendTimeout:  3 * time.Second,
-		BaseBackoff:  time.Second,
-		MaxBackoff:   30 * time.Second,
-		Concurrency:  8,
+		PollInterval:   time.Second,
+		SendTimeout:    3 * time.Second,
+		BaseBackoff:    time.Second,
+		MaxBackoff:     30 * time.Second,
+		FastWindow:     5 * time.Minute,
+		SlowMaxBackoff: 15 * time.Minute,
+		Concurrency:    8,
 	}, log)
 	if err != nil {
 		return err

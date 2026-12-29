@@ -58,12 +58,15 @@ Good tests here check behavior from outside: when sends happen, how many, and wh
 - internal/service/delivery_service_test.go (standards, slice 1): TestFailedAttemptRetriesAfterBackoffNotAfterLease hand-wires the harness instead of using newHarness. Accepted for now: slice 2 needs custom config too and will give newHarness a config parameter.
 - internal/service/delivery_service_test.go (standards, slice 1): `neverAcks` declared between tests instead of beside fakeDevice. Accepted: cosmetic placement.
 - internal/domain/booking.go (spec, slice 1): no test that old data without leaseUntil loads as not leased. Accepted: omitzero + the zero time.Time is "not leased" by construction in Due.
+- internal/service/delivery_service_test.go (standards, slice 2): phase tests repeat setup and the gap loop; minimum counts (10, 60, 3 slow gaps) aren't derived from config; `cfg := phaseConfig` copied where unchanged. Accepted: test-style nits; each minimum only guards against a vacuous pass.
+- internal/service/delivery_service.go (standards+spec, slice 2): FastWindow == 0 has no test; no guard for SlowMaxBackoff < MaxBackoff. Accepted: zero-value fallback is not in the spec and only keeps configs without the fields working; the server sets both.
 
 ## Checklist
 
 - [x] 1. Separate lease from backoff (`LeaseUntil`), behavior unchanged; backoff-cap overflow test.
-- [ ] 2. Slow phase: `FastWindow` + `SlowMaxBackoff`, server defaults 5 min / 15 min, phase tests.
+- [x] 2. Slow phase: `FastWindow` + `SlowMaxBackoff`, server defaults 5 min / 15 min, phase tests.
 - [ ] 3. Expedite on registration: repository operation, `DeliveryService.Expedite`, `DeviceService` callback, wiring, expedite-during-send rule; acceptance test (10 min offline → delivered in seconds), no-overlap and other-guest tests.
 - [ ] 4. Simulator re-registers on reconnect; end-to-end test of the reconnect; README updates (ASSUMPTIONS, NOT BUILT scale paragraph).
 
 ## Flow Log
+1. Separate lease from backoff | risk: medium | rounds: 2 | review: fixed lease-not-cleared (no test caught it); accepted harness dup, placement, old-data test | verifier: 47/47, 67 incl. subtests | Jira: n/a | commit: d3e2866 | next: item 2 slow phase

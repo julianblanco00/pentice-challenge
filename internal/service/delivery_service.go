@@ -22,7 +22,11 @@ type DeliveryConfig struct {
 	SendTimeout  time.Duration
 	BaseBackoff  time.Duration
 	MaxBackoff   time.Duration
-	Concurrency  int
+	// FastWindow is how long after booking the cap is MaxBackoff (zero: no slow phase).
+	FastWindow time.Duration
+	// SlowMaxBackoff caps backoff once the booking is older than FastWindow (zero: MaxBackoff).
+	SlowMaxBackoff time.Duration
+	Concurrency    int
 }
 
 type DeliveryService struct {
@@ -133,7 +137,7 @@ func (s *DeliveryService) send(ctx context.Context, b domain.Booking) {
 			return false // acked meanwhile: nothing to record
 		}
 		cur.Delivery.LeaseUntil = time.Time{} // the attempt is over: only backoff gates the next one
-		cur.Delivery.NextAttemptAt = s.now().UTC().Add(s.backoff(cur.Delivery.Attempts))
+		cur.Delivery.NextAttemptAt = s.now().UTC().Add(s.backoff(cur.CreatedAt, cur.Delivery.Attempts))
 		cur.Delivery.LastError = lastError
 		return true
 	})
@@ -147,12 +151,17 @@ func (s *DeliveryService) send(ctx context.Context, b domain.Booking) {
 	log.Log(ctx, level, msg, "err", sendErr)
 }
 
-// backoff is exponential with jitter, capped at MaxBackoff. Jitter spreads retries
-// so devices coming back online at once don't all get hit at the same instant.
-func (s *DeliveryService) backoff(attempt int) time.Duration {
-	d := s.cfg.MaxBackoff
+// backoff is exponential with jitter. The cap is MaxBackoff while the booking is younger than
+// FastWindow and SlowMaxBackoff after. Jitter spreads retries so devices coming back online
+// at once don't all get hit at the same instant.
+func (s *DeliveryService) backoff(createdAt time.Time, attempt int) time.Duration {
+	limit := s.cfg.MaxBackoff
+	if s.cfg.FastWindow > 0 && s.cfg.SlowMaxBackoff > 0 && s.now().Sub(createdAt) >= s.cfg.FastWindow {
+		limit = s.cfg.SlowMaxBackoff
+	}
+	d := limit
 	if shift := attempt - 1; shift < 30 {
-		d = min(s.cfg.BaseBackoff<<shift, s.cfg.MaxBackoff)
+		d = min(s.cfg.BaseBackoff<<shift, limit)
 	}
 	return d/2 + rand.N(d/2+1)
 }

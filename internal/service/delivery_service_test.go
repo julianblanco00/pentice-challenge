@@ -35,6 +35,7 @@ const (
 type fakeDevice struct {
 	mu          sync.Mutex
 	calls       int
+	times       []time.Time
 	sentTo      map[string]string // code -> endpoint
 	failFirst   int
 	delay       time.Duration
@@ -47,6 +48,7 @@ func (d *fakeDevice) Notify(ctx context.Context, endpoint string, c domain.Confi
 	d.mu.Lock()
 	d.calls++
 	call := d.calls
+	d.times = append(d.times, time.Now())
 	if d.sentTo == nil {
 		d.sentTo = map[string]string{}
 	}
@@ -80,6 +82,12 @@ func (d *fakeDevice) Calls() int {
 	return d.calls
 }
 
+func (d *fakeDevice) Times() []time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]time.Time(nil), d.times...)
+}
+
 func (d *fakeDevice) MaxInFlight() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -102,6 +110,11 @@ type harness struct {
 // newHarness wires the services on p. Ana's phone is registered unless the test opts out.
 func newHarness(t *testing.T, p storage.Persister, device service.Notifier, registerAna bool) harness {
 	t.Helper()
+	return newHarnessWith(t, p, device, registerAna, testConfig)
+}
+
+func newHarnessWith(t *testing.T, p storage.Persister, device service.Notifier, registerAna bool, cfg service.DeliveryConfig) harness {
+	t.Helper()
 	repo, err := repository.OpenBookingRepository(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +123,7 @@ func newHarness(t *testing.T, p storage.Persister, device service.Notifier, regi
 	if err != nil {
 		t.Fatal(err)
 	}
-	deliveries := service.NewDeliveryService(repo, deviceRepo, device, testConfig, slog.New(slog.DiscardHandler), time.Now)
+	deliveries := service.NewDeliveryService(repo, deviceRepo, device, cfg, slog.New(slog.DiscardHandler), time.Now)
 	h := harness{
 		repo:       repo,
 		devices:    service.NewDeviceService(deviceRepo, time.Now),
@@ -271,23 +284,8 @@ func TestFailedAttemptRetriesAfterBackoffNotAfterLease(t *testing.T) {
 			MaxBackoff:   200 * time.Millisecond,
 			Concurrency:  4,
 		}
-		p := storage.NewMemoryPersister()
-		repo, err := repository.OpenBookingRepository(t.Context(), p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		deviceRepo, err := repository.OpenDeviceRepository(t.Context(), p)
-		if err != nil {
-			t.Fatal(err)
-		}
 		device := &fakeDevice{failFirst: 1}
-		deliveries := service.NewDeliveryService(repo, deviceRepo, device, cfg, slog.New(slog.DiscardHandler), time.Now)
-		devices := service.NewDeviceService(deviceRepo, time.Now)
-		bookings := service.NewBookingService(repo, fixedCodes("aaaaa"), time.Now, deliveries.Wake)
-		if _, err := devices.Register(t.Context(), ana, anaPhone); err != nil {
-			t.Fatal(err)
-		}
-		h := harness{repo: repo, devices: devices, bookings: bookings, deliveries: deliveries}
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
 		h.startWorker(t)
 		h.book(t, "R1", ana)
 
@@ -295,6 +293,90 @@ func TestFailedAttemptRetriesAfterBackoffNotAfterLease(t *testing.T) {
 		synctest.Wait()
 		if device.Calls() < 2 {
 			t.Fatalf("calls=%d after 1s, want a retry within the backoff window (lease is %v)", device.Calls(), 2*cfg.SendTimeout)
+		}
+	})
+}
+
+var phaseConfig = service.DeliveryConfig{
+	PollInterval:   100 * time.Millisecond,
+	SendTimeout:    time.Second,
+	BaseBackoff:    time.Second,
+	MaxBackoff:     2 * time.Second,
+	FastWindow:     time.Minute,
+	SlowMaxBackoff: time.Minute,
+	Concurrency:    4,
+}
+
+func TestRetriesStayWithinMaxBackoffInsideFastWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := phaseConfig
+		device := &fakeDevice{failFirst: neverAcks}
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(cfg.FastWindow - 5*time.Second)
+		synctest.Wait()
+		times := device.Times()
+		if len(times) < 10 {
+			t.Fatalf("only %d attempts in the fast window", len(times))
+		}
+		for i := 1; i < len(times); i++ {
+			if gap := times[i].Sub(times[i-1]); gap > cfg.MaxBackoff+cfg.PollInterval {
+				t.Fatalf("gap %d is %v, want at most MaxBackoff %v", i, gap, cfg.MaxBackoff)
+			}
+		}
+	})
+}
+
+func TestRetriesSlowDownAfterFastWindowWithoutRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := phaseConfig
+		device := &fakeDevice{failFirst: neverAcks}
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		h.startWorker(t)
+		start := time.Now()
+		h.book(t, "R1", ana)
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		times := device.Times()
+		slowGaps := 0
+		for i := 1; i < len(times); i++ {
+			if times[i-1].Sub(start) < cfg.FastWindow {
+				continue
+			}
+			slowGaps++
+			gap := times[i].Sub(times[i-1])
+			if gap < cfg.SlowMaxBackoff/2 || gap > cfg.SlowMaxBackoff+cfg.PollInterval {
+				t.Fatalf("slow-phase gap %d is %v, want within [%v, %v]", i, gap, cfg.SlowMaxBackoff/2, cfg.SlowMaxBackoff)
+			}
+		}
+		if slowGaps < 3 {
+			t.Fatalf("only %d slow-phase gaps in 10 minutes", slowGaps)
+		}
+	})
+}
+
+func TestZeroSlowMaxBackoffKeepsMaxBackoffAfterFastWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := phaseConfig
+		cfg.SlowMaxBackoff = 0
+		device := &fakeDevice{failFirst: neverAcks}
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(3 * cfg.FastWindow)
+		synctest.Wait()
+		times := device.Times()
+		if len(times) < 60 {
+			t.Fatalf("only %d attempts, want MaxBackoff pacing throughout", len(times))
+		}
+		for i := 1; i < len(times); i++ {
+			if gap := times[i].Sub(times[i-1]); gap > cfg.MaxBackoff+cfg.PollInterval {
+				t.Fatalf("gap %d is %v, want at most MaxBackoff %v", i, gap, cfg.MaxBackoff)
+			}
 		}
 	})
 }
