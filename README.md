@@ -38,7 +38,7 @@ Run the steps below in another terminal, in order. Each phone has `GET /inbox`, 
 
 ```bash
 curl -i -X POST localhost:3000/bookings -d '{"reservationId":"R1","guest":"bob@example.com"}'
-# 201 {"reservationId":"R1","status":"pending_delivery"}  (no code here)
+# 201 {"reservationId":"R1","status":"pending"}  (no code here)
 curl localhost:4002/inbox
 # one notification; copy its confirmationCode
 curl localhost:3000/<code>
@@ -49,7 +49,7 @@ curl localhost:3000/<code>
 
 ```bash
 curl -i -X POST localhost:3000/bookings -d '{"reservationId":"R1","guest":"bob@example.com"}'
-# 200, same booking: no new code, no second notification (Bob's inbox still has one)
+# 200, same booking with its current status ("delivered"): no new code, no second notification (Bob's inbox still has one)
 curl -i -X POST localhost:3000/bookings -d '{"reservationId":"R1","guest":"ana@example.com"}'
 # 409: that reservation belongs to another guest
 ```
@@ -251,7 +251,7 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 
 ### How I verified it
 
-- `go test -race` on every change; 58 tests (85 with subtests), timing-sensitive packages re-run 5–10 times to rule out flakiness.
+- `go test -race` on every change; 59 tests (86 with subtests), timing-sensitive packages re-run 5–10 times to rule out flakiness.
 - `testing/synctest` (virtual clock) to test minutes of retries deterministically.
 - End-to-end tests with a real server and real devices over HTTP: lost acks plus a device that starts offline (each guest ends with exactly one notification, and `GET /{code}` shows `delivered` with a masked contact), and a phone that is offline past the fast phase, reconnects and gets its confirmation within about a second.
 - Manual runs of the binaries with chaos flags.

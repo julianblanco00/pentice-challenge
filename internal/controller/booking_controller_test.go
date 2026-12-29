@@ -71,6 +71,20 @@ func TestCreateBooking(t *testing.T) {
 	}
 }
 
+func TestRepeatedCreateReportsTheCurrentDeliveryStatus(t *testing.T) {
+	srv := newServer(t)
+	body := `{"reservationId":"R1","guest":"ana@example.com"}`
+	if _, resp := post(t, srv, body); !strings.Contains(resp, `"status":"pending"`) {
+		t.Fatalf("new booking: want pending, got %s", resp)
+	}
+	if status, resp := postTo(t, srv, "/deliveries/a2b34/ack", ""); status != http.StatusOK {
+		t.Fatalf("ack: status %d, body %s", status, resp)
+	}
+	if _, resp := post(t, srv, body); !strings.Contains(resp, `"status":"delivered"`) {
+		t.Fatalf("repeat after delivery: want delivered, got %s", resp)
+	}
+}
+
 func TestCreateBookingWithSameReservationForAnotherGuestConflicts(t *testing.T) {
 	srv := newServer(t)
 	if status, resp := post(t, srv, `{"reservationId":"R1","guest":"ana@example.com"}`); status != http.StatusCreated {

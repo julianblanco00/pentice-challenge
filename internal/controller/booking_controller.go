@@ -50,8 +50,8 @@ func (r *createBookingRequest) validate() string {
 
 // No confirmation code here: it is delivered to the guest out-of-band.
 type createBookingResponse struct {
-	ReservationID string `json:"reservationId"`
-	Status        string `json:"status"`
+	ReservationID string                `json:"reservationId"`
+	Status        domain.DeliveryStatus `json:"status"`
 }
 
 func (c *BookingController) Create(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +83,7 @@ func (c *BookingController) Create(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	c.log.Info("booking stored", "reservationId", b.ReservationID, "created", created)
-	writeJSON(w, status, createBookingResponse{ReservationID: b.ReservationID, Status: "pending_delivery"})
+	writeJSON(w, status, createBookingResponse{ReservationID: b.ReservationID, Status: b.Delivery.Status})
 }
 
 type deliveryView struct {

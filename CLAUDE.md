@@ -12,7 +12,7 @@ Booking confirmation delivery service (code challenge). Go 1.26, stdlib only.
   - `gofmt -l .` must print nothing
   - `go vet ./...`
   - `go test -race -count=1 ./...`
-- **False-green suites:** none known. No test skips on env vars, services or flags (58 defined = 58 executed, 85 incl. subtests, after the reservation conflict check). Re-check the count if a new `t.Skip` appears.
+- **False-green suites:** none known. No test skips on env vars, services or flags (59 defined = 59 executed, 86 incl. subtests, after the POST status fix). Re-check the count if a new `t.Skip` appears.
 - **Never-run commands:** none. All storage is local files under `data/` and `data-device/` (gitignored); tests use `t.TempDir()` or the in-memory persister.
 - **Test conventions:** stdlib `testing` only, black-box `_test` packages next to each package. Time-dependent delivery tests use `testing/synctest` (virtual clock). HTTP tests use `httptest`. Fakes are hand-written in the test file (fake notifier, failing or toggled persister).
 - **Build-order traps:** none.
