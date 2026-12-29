@@ -156,7 +156,7 @@ curl -X POST localhost:3000/bookings -d '{"reservationId":"R2","guest":"bob@exam
 ```
 
 Watch the logs:
-- **Server:** failed attempts while Ana is offline, then retries until her ack gets through.
+- **Server:** failed attempts (`guest has no registered device`) while Ana is offline, since a phone without signal can't register either; then retries until her ack gets through.
 - **Ana's phone:** `registered with server` once it comes back online (which makes the server send right away), then `NEW notification shown to guest` once, then `duplicate suppressed, re-acking` for every resend.
 
 Then check the results:
@@ -227,11 +227,11 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 
 - **Claude Code** (model Claude Opus 5.5) as a pair programmer in the terminal.
 - Independent review sub-agents on the diffs: standards, spec fidelity, danger, plus simplification, efficiency and "altitude" (is a fix at the right depth).
-- `GET /{code}` was built with a `feature-flow` workflow:
+- `GET /{code}` and the reconnect wake-up were built with a `feature-flow` workflow:
   1. A short design Q&A.
-  2. A written spec (`docs/specs/get-booking-by-code.md`).
-  3. Three test-first slices, each reviewed by 2–3 agents and verified before committing.
-  4. A final integration review (APPROVE).
+  2. A written spec (`docs/specs/get-booking-by-code.md`, `docs/specs/wake-on-reconnect.md`).
+  3. Test-first slices (3 and 4), each reviewed by 2–3 agents and verified before committing.
+  4. A final integration review (APPROVE for both).
 - I worked in small steps. I defined each step, read the result, asked questions until I could defend it, and asked for changes before moving on. The AI wrote most of the code; the design decisions below were mine.
 
 ### Decisions I drove
@@ -265,6 +265,7 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 - **A spec rule that could not work.** My own spec said to detect "a reconnect during a send" by comparing the schedule with the lease, but while a send is in flight the schedule is always in the past. Spotted while briefing the slice; the spec now records the correction and the rule that replaced it.
 - **Tests that could pass without testing anything.** The first end-to-end reconnect test passed even with the reconnect removed (a normal retry delivered anyway); found by forcing it red, then hardened with a precondition. Another test could fail by chance on a jittered retry; made deterministic.
 - **A simplification that broke shutdown.** Asked to trim `cmd/guest-device/main.go`, the AI proposed replacing the shutdown `select` with a goroutine; that would have let the process exit before in-flight requests finished. Caught on re-reading before committing and reverted.
+- **A hard-coded status.** `POST /bookings` always answered `"status":"pending_delivery"`, even for a repeated POST of a booking already delivered. Found while running the README walkthrough literally; it now returns the real status.
 - **Details:** times saved in mixed time zones, a leftover import, and comments that were too long and noisy (I asked to cut them down).
 
 ### How I verified it
@@ -273,7 +274,9 @@ curl localhost:3000/<code>       # booking details; the code is in the inbox abo
 - `testing/synctest` (virtual clock) to test minutes of retries deterministically.
 - End-to-end tests with a real server and real devices over HTTP: lost acks plus a device that starts offline (each guest ends with exactly one notification, and `GET /{code}` shows `delivered` with a masked contact), and a phone that is offline past the fast phase, reconnects and gets its confirmation within about a second.
 - Manual runs of the binaries with chaos flags.
-- A mutation check: I broke the lease on purpose and confirmed the timing test fails.
+- The Docker walkthrough in HOW TO RUN, run by copying its commands literally from a clean start; every case gave the documented result.
+- Mutation checks: I broke the lease, and later the unknown-code counting, on purpose and confirmed the tests fail.
+- The `GET /{code}` limit got its own standards and danger reviews; the IPv6 `/64` keying came from that review, and the accepted limits are listed in NOT BUILT.
 - Every commit builds and passes its tests on its own.
 
 ### What I reviewed myself
