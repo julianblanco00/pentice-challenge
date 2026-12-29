@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -55,14 +54,8 @@ type createBookingResponse struct {
 }
 
 func (c *BookingController) Create(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req createBookingRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if msg := req.validate(); msg != "" {
-		writeError(w, http.StatusBadRequest, msg)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 

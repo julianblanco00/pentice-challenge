@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -46,14 +45,8 @@ func (r *registerDeviceRequest) validate() string {
 
 // Register is called by the guest's app on startup, like registering a push token.
 func (c *DeviceController) Register(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req registerDeviceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if msg := req.validate(); msg != "" {
-		writeError(w, http.StatusBadRequest, msg)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	d, err := c.svc.Register(r.Context(), req.Guest, req.Endpoint)

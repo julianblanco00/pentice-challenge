@@ -31,7 +31,6 @@ func (w *Webhook) Notify(ctx context.Context, endpoint string, c domain.Confirma
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", c.Code)
 
 	resp, err := w.client.Do(req)
 	if err != nil {

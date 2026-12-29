@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -43,14 +44,11 @@ func run(log *slog.Logger) error {
 	}
 
 	workerCtx, stopWorker := context.WithCancel(context.Background())
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		a.Deliveries.Run(workerCtx)
-	}()
+	var worker sync.WaitGroup
+	worker.Go(func() { a.Deliveries.Run(workerCtx) })
 	defer func() {
 		stopWorker()
-		<-workerDone
+		worker.Wait()
 	}()
 
 	srv := &http.Server{Addr: addr, Handler: a.Handler, ReadHeaderTimeout: 5 * time.Second}

@@ -12,10 +12,8 @@ import (
 
 func TestWebhook(t *testing.T) {
 	var got domain.Confirmation
-	var key string
 	status := http.StatusAccepted
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key = r.Header.Get("Idempotency-Key")
 		_ = json.NewDecoder(r.Body).Decode(&got)
 		w.WriteHeader(status)
 	}))
@@ -25,8 +23,8 @@ func TestWebhook(t *testing.T) {
 	if err := notifier.NewWebhook().Notify(t.Context(), srv.URL, c); err != nil {
 		t.Fatal(err)
 	}
-	if got != c || key != "a2b34" {
-		t.Fatalf("got %+v key=%q", got, key)
+	if got != c {
+		t.Fatalf("got %+v", got)
 	}
 
 	status = http.StatusServiceUnavailable
