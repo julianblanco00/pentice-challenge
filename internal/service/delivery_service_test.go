@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -239,8 +241,8 @@ func TestLeaseThenBackoffTiming(t *testing.T) {
 
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if d := h.delivery(t, "R1"); !d.NextAttemptAt.Equal(claimedAt.Add(2 * testConfig.SendTimeout)) {
-			t.Fatalf("lease: nextAttemptAt=%v, claimed at %v", d.NextAttemptAt, claimedAt)
+		if d := h.delivery(t, "R1"); !d.LeaseUntil.Equal(claimedAt.Add(2 * testConfig.SendTimeout)) {
+			t.Fatalf("lease: leaseUntil=%v, claimed at %v", d.LeaseUntil, claimedAt)
 		}
 
 		time.Sleep(testConfig.SendTimeout - time.Second)
@@ -255,6 +257,72 @@ func TestLeaseThenBackoffTiming(t *testing.T) {
 			t.Fatalf("backoff: nextAttemptAt=%v, want within [%v, %v]", d.NextAttemptAt, lo, hi)
 		}
 	})
+}
+
+// neverAcks makes the fake device fail every send in the test.
+const neverAcks = 1 << 30
+
+func TestFailedAttemptRetriesAfterBackoffNotAfterLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := service.DeliveryConfig{
+			PollInterval: 50 * time.Millisecond,
+			SendTimeout:  3 * time.Second,
+			BaseBackoff:  100 * time.Millisecond,
+			MaxBackoff:   200 * time.Millisecond,
+			Concurrency:  4,
+		}
+		p := storage.NewMemoryPersister()
+		repo, err := repository.OpenBookingRepository(t.Context(), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deviceRepo, err := repository.OpenDeviceRepository(t.Context(), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		device := &fakeDevice{failFirst: 1}
+		deliveries := service.NewDeliveryService(repo, deviceRepo, device, cfg, slog.New(slog.DiscardHandler), time.Now)
+		devices := service.NewDeviceService(deviceRepo, time.Now)
+		bookings := service.NewBookingService(repo, fixedCodes("aaaaa"), time.Now, deliveries.Wake)
+		if _, err := devices.Register(t.Context(), ana, anaPhone); err != nil {
+			t.Fatal(err)
+		}
+		h := harness{repo: repo, devices: devices, bookings: bookings, deliveries: deliveries}
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(time.Second) // well past the backoff, well inside the 2*SendTimeout lease
+		synctest.Wait()
+		if device.Calls() < 2 {
+			t.Fatalf("calls=%d after 1s, want a retry within the backoff window (lease is %v)", device.Calls(), 2*cfg.SendTimeout)
+		}
+	})
+}
+
+func TestBackoffStaysWithinMaxForHugeAttemptCounts(t *testing.T) {
+	for _, attempts := range []int{29, 30, 31, 63, 64, 1000, math.MaxInt32} {
+		t.Run(strconv.Itoa(attempts), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				device := &fakeDevice{failFirst: neverAcks}
+				h := newHarness(t, storage.NewMemoryPersister(), device, true)
+				start := time.Now()
+				h.book(t, "R1", ana)
+				seed := func(b *domain.Booking) bool { b.Delivery.Attempts = attempts; return true }
+				if _, _, err := h.repo.Update(t.Context(), "R1", seed); err != nil {
+					t.Fatal(err)
+				}
+				h.startWorker(t)
+
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				d := h.delivery(t, "R1")
+				lo, hi := start.Add(testConfig.MaxBackoff/2), start.Add(testConfig.MaxBackoff)
+				if device.Calls() != 1 || d.NextAttemptAt.Before(lo) || d.NextAttemptAt.After(hi) {
+					t.Fatalf("calls=%d nextAttemptAt=%v, want within [%v, %v]", device.Calls(), d.NextAttemptAt, lo, hi)
+				}
+			})
+		})
+	}
 }
 
 func TestEachGuestGetsTheirOwnDevice(t *testing.T) {

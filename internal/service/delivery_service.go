@@ -110,7 +110,7 @@ func (s *DeliveryService) claim(ctx context.Context, reservationID string) (doma
 			return false
 		}
 		b.Delivery.Attempts++
-		b.Delivery.NextAttemptAt = now.Add(2 * s.cfg.SendTimeout)
+		b.Delivery.LeaseUntil = now.Add(2 * s.cfg.SendTimeout)
 		return true
 	})
 }
@@ -132,6 +132,7 @@ func (s *DeliveryService) send(ctx context.Context, b domain.Booking) {
 		if cur.Delivery.Status != domain.DeliveryPending {
 			return false // acked meanwhile: nothing to record
 		}
+		cur.Delivery.LeaseUntil = time.Time{} // the attempt is over: only backoff gates the next one
 		cur.Delivery.NextAttemptAt = s.now().UTC().Add(s.backoff(cur.Delivery.Attempts))
 		cur.Delivery.LastError = lastError
 		return true

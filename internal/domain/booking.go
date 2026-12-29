@@ -25,6 +25,7 @@ type Delivery struct {
 	Status        DeliveryStatus `json:"status"`
 	Attempts      int            `json:"attempts"`
 	NextAttemptAt time.Time      `json:"nextAttemptAt"`
+	LeaseUntil    time.Time      `json:"leaseUntil,omitzero"`
 	LastError     string         `json:"lastError,omitempty"`
 	DeliveredAt   *time.Time     `json:"deliveredAt,omitempty"`
 }
@@ -48,7 +49,7 @@ var (
 )
 
 func (d Delivery) Due(now time.Time) bool {
-	return d.Status == DeliveryPending && !d.NextAttemptAt.After(now)
+	return d.Status == DeliveryPending && !d.NextAttemptAt.After(now) && !d.LeaseUntil.After(now)
 }
 
 // MarkDelivered reports false if it was already delivered.
@@ -58,6 +59,7 @@ func (d *Delivery) MarkDelivered(now time.Time) bool {
 	}
 	d.Status = DeliveryDelivered
 	d.DeliveredAt = &now
+	d.LeaseUntil = time.Time{}
 	d.LastError = ""
 	return true
 }
