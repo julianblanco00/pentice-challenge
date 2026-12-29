@@ -2,7 +2,9 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -107,6 +109,45 @@ func TestGuestSeesOneNotificationDespiteRetries(t *testing.T) {
 	}
 	assertInbox(t, "ana", ana, anas.Code)
 	assertInbox(t, "bob", bob, bobs.Code)
+
+	assertLookup(t, server.URL, anas, "a***@example.com", "ana@example.com")
+	assertLookup(t, server.URL, bobs, "b***@example.com", "bob@example.com")
+}
+
+func assertLookup(t *testing.T, baseURL string, b domain.Booking, wantGuest, rawEmail string) {
+	t.Helper()
+	resp, err := http.Get(baseURL + "/" + b.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: want 200, got %d", b.Code, resp.StatusCode)
+	}
+	var got struct {
+		ReservationID string `json:"reservationId"`
+		Guest         string `json:"guest"`
+		Delivery      struct {
+			Status      string  `json:"status"`
+			DeliveredAt *string `json:"deliveredAt"`
+		} `json:"delivery"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Delivery.Status != "delivered" || got.Delivery.DeliveredAt == nil {
+		t.Errorf("%s: want delivered with deliveredAt, got %+v", b.Code, got.Delivery)
+	}
+	if got.ReservationID != b.ReservationID {
+		t.Errorf("reservationId: want %s, got %s", b.ReservationID, got.ReservationID)
+	}
+	if got.Guest != wantGuest {
+		t.Errorf("guest: want %s, got %s", wantGuest, got.Guest)
+	}
+	if strings.Contains(string(raw), rawEmail) {
+		t.Errorf("body leaks raw email: %s", raw)
+	}
 }
 
 func waitDelivered(t *testing.T, a *app.App, reservationID string) domain.Booking {
