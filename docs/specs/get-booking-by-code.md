@@ -79,3 +79,6 @@ The challenge requires `GET /:code` to return a JSON object with the booking det
 ## Flow Log
 1. MaskContact | risk: low | rounds: 1 | review: accepted 4 standards nits | verifier: 53/53 pass | Jira: n/a | commit: 15f58f8 | next: item 2 GET /{code}
 2. GET /{code} | risk: medium | rounds: 1 | review: accepted weak-assert (covered in 3), test-style nits, untested 500 | verifier: 45/45 tests, 58 incl. subtests | Jira: n/a | commit: 0bed67a | next: item 3 e2e
+3. e2e GET after delivery | risk: low | rounds: 1 | review: accepted test-style nits | verifier: 45/45, e2e 5/5 | Jira: n/a | commit: b4e0f30 | next: final review
+
+Final review: APPROVE (warnings: root catch-all GET returns 400 for any single-segment path, accepted; enumeration documented in README NOT BUILT)
