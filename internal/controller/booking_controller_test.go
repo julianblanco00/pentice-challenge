@@ -1,10 +1,12 @@
 package controller_test
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -123,5 +125,116 @@ func TestRegisterDevice(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("%s: want %d, got %d", body, want, resp.StatusCode)
 		}
+	}
+}
+
+func get(t *testing.T, srv *httptest.Server, path string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(srv.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func decodeMap(t *testing.T, body string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("decode %q: %v", body, err)
+	}
+	return m
+}
+
+func keys(m map[string]any) []string {
+	var ks []string
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
+}
+
+func TestGetBookingReturnsPublicFieldsOnly(t *testing.T) {
+	srv := newServer(t)
+	post(t, srv, `{"reservationId":"R123","guest":"ana@example.com"}`)
+
+	status, body := get(t, srv, "/a2b34")
+	if status != http.StatusOK {
+		t.Fatalf("status %d, body %s", status, body)
+	}
+	m := decodeMap(t, body)
+	if got, want := keys(m), []string{"confirmationCode", "createdAt", "delivery", "guest", "reservationId"}; !slices.Equal(got, want) {
+		t.Fatalf("keys %v, want %v", got, want)
+	}
+	if m["confirmationCode"] != "a2b34" || m["reservationId"] != "R123" {
+		t.Fatalf("unexpected identity fields: %s", body)
+	}
+	if g, _ := m["guest"].(string); g == "" || g == "ana@example.com" {
+		t.Fatalf("guest not masked: %q", g)
+	}
+	for _, leak := range []string{"ana@example.com", "attempts", "nextAttemptAt", "lastError"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("body leaks %q: %s", leak, body)
+		}
+	}
+}
+
+func TestGetBookingDeliveryState(t *testing.T) {
+	srv := newServer(t)
+	post(t, srv, `{"reservationId":"R123","guest":"ana@example.com"}`)
+
+	_, body := get(t, srv, "/a2b34")
+	d := decodeMap(t, body)["delivery"].(map[string]any)
+	if d["status"] != "pending" {
+		t.Fatalf("want pending, got %v", d["status"])
+	}
+	if _, ok := d["deliveredAt"]; ok {
+		t.Fatalf("deliveredAt present while pending: %s", body)
+	}
+
+	postTo(t, srv, "/deliveries/a2b34/ack", "")
+
+	_, body = get(t, srv, "/a2b34")
+	d = decodeMap(t, body)["delivery"].(map[string]any)
+	if d["status"] != "delivered" {
+		t.Fatalf("want delivered, got %v", d["status"])
+	}
+	if at, _ := d["deliveredAt"].(string); at == "" {
+		t.Fatalf("deliveredAt missing after ack: %s", body)
+	}
+	if got := keys(d); !slices.Equal(got, []string{"deliveredAt", "status"}) {
+		t.Fatalf("delivery keys %v", got)
+	}
+}
+
+func TestGetBookingNormalizesCode(t *testing.T) {
+	srv := newServer(t)
+	post(t, srv, `{"reservationId":"R123","guest":"ana@example.com"}`)
+
+	for _, path := range []string{"/A2B34", "/%20a2b34%20"} {
+		if status, body := get(t, srv, path); status != http.StatusOK {
+			t.Fatalf("%s: want 200, got %d (%s)", path, status, body)
+		}
+	}
+}
+
+func TestGetBookingRejectsMalformedCode(t *testing.T) {
+	srv := newServer(t)
+	for _, path := range []string{"/bad!!", "/abc", "/a2b345"} {
+		status, body := get(t, srv, path)
+		if status != http.StatusBadRequest || body != "{\"error\":\"invalid confirmation code\"}\n" {
+			t.Fatalf("%s: got %d %q", path, status, body)
+		}
+	}
+}
+
+func TestGetBookingUnknownCode(t *testing.T) {
+	srv := newServer(t)
+	status, body := get(t, srv, "/zzzzz")
+	if status != http.StatusNotFound || body != "{\"error\":\"unknown confirmation code\"}\n" {
+		t.Fatalf("got %d %q", status, body)
 	}
 }

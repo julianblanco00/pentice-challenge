@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"pentice-booking/internal/domain"
 	"pentice-booking/internal/service"
@@ -80,4 +81,42 @@ func (c *BookingController) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	c.log.Info("booking stored", "reservationId", b.ReservationID, "created", created)
 	writeJSON(w, status, createBookingResponse{ReservationID: b.ReservationID, Status: "pending_delivery"})
+}
+
+type deliveryView struct {
+	Status      domain.DeliveryStatus `json:"status"`
+	DeliveredAt *time.Time            `json:"deliveredAt,omitempty"`
+}
+
+// bookingView is the public shape of a booking: no retry internals, guest contact masked.
+type bookingView struct {
+	Code          string       `json:"confirmationCode"`
+	ReservationID string       `json:"reservationId"`
+	Guest         string       `json:"guest"`
+	CreatedAt     time.Time    `json:"createdAt"`
+	Delivery      deliveryView `json:"delivery"`
+}
+
+func (c *BookingController) Get(w http.ResponseWriter, r *http.Request) {
+	code := domain.NormalizeCode(r.PathValue("code"))
+	if !domain.ValidCode(code) {
+		writeError(w, http.StatusBadRequest, "invalid confirmation code")
+		return
+	}
+	b, err := c.svc.FindByCode(r.Context(), code)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		writeError(w, http.StatusNotFound, "unknown confirmation code")
+	case err != nil:
+		c.log.Error("get booking failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, bookingView{
+			Code:          b.Code,
+			ReservationID: b.ReservationID,
+			Guest:         domain.MaskContact(b.Guest),
+			CreatedAt:     b.CreatedAt,
+			Delivery:      deliveryView{Status: b.Delivery.Status, DeliveredAt: b.Delivery.DeliveredAt},
+		})
+	}
 }

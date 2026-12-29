@@ -65,11 +65,15 @@ The challenge requires `GET /:code` to return a JSON object with the booking det
 - internal/domain/contact.go (standards): a 5-char non-email shows 3 of 5 chars. Accepted: prescribed by the spec masking rule; contacts are emails or phones in practice.
 - internal/domain/contact_test.go (standards): case name "two at signs" hides that it uses the generic branch. Accepted: cosmetic; the expected value documents the behavior.
 - internal/domain/contact_test.go (standards): `@x.com` → `@***om` pinned as expected output. Accepted: spec-compliant fallback for a malformed email; pinning it documents the edge case.
+- internal/controller/booking_controller_test.go (standards+spec): masked guest asserted only as "changed", not the literal. Accepted: MaskContact is pinned by its unit test; slice 3 (end-to-end) asserts the literal `a***@example.com`.
+- internal/controller/booking_controller_test.go (standards): get/post helpers share shape; TestGetBookingDeliveryState checks pending, ack and delivered in one test; io.ReadAll error ignored in a helper. Accepted: cosmetic test-style nits.
+- internal/controller (spec, minor): the 500 path is untested. Accepted: not in Testing Decisions; the in-memory repos can't fail through the HTTP harness.
 
 ## Checklist
 
 - [x] 1. `domain.MaskContact` with unit tests (Seam 2).
-- [ ] 2. `BookingService.FindByCode` + `GET /{code}` controller handler, route, response type, validation and error mapping, with HTTP tests (Seam 1).
+- [x] 2. `BookingService.FindByCode` + `GET /{code}` controller handler, route, response type, validation and error mapping, with HTTP tests (Seam 1).
 - [ ] 3. End-to-end: assert `GET /{code}` after delivery in `internal/app` test.
 
 ## Flow Log
+1. MaskContact | risk: low | rounds: 1 | review: accepted 4 standards nits | verifier: 53/53 pass | Jira: n/a | commit: 15f58f8 | next: item 2 GET /{code}

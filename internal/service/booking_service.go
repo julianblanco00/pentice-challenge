@@ -65,3 +65,8 @@ func (s *BookingService) Create(ctx context.Context, in CreateBookingInput) (dom
 	}
 	return domain.Booking{}, false, domain.ErrCodeSpaceExhausted
 }
+
+// FindByCode expects a normalized, valid code; it returns domain.ErrNotFound if unknown.
+func (s *BookingService) FindByCode(ctx context.Context, code string) (domain.Booking, error) {
+	return s.repo.FindByCode(ctx, code)
+}
