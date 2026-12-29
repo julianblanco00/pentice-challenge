@@ -1,0 +1,26 @@
+# docker compose up --build: server + two simulated phones.
+services:
+  server:
+    build: .
+    image: pentice-booking
+    ports: ["3000:3000"]
+
+  # Ana's phone: starts offline for 5s and loses half of its acks.
+  ana:
+    build: .
+    image: pentice-booking
+    entrypoint: ["guest-device"]
+    command: ["-guest", "ana@example.com", "-addr", ":4001", "-endpoint", "http://ana:4001/notifications",
+              "-server", "http://server:3000", "-offline-for", "5s", "-ack-drop", "0.5"]
+    ports: ["4001:4001"]
+    depends_on: [server]
+
+  # Bob's phone: well behaved.
+  bob:
+    build: .
+    image: pentice-booking
+    entrypoint: ["guest-device"]
+    command: ["-guest", "bob@example.com", "-addr", ":4002", "-endpoint", "http://bob:4002/notifications",
+              "-server", "http://server:3000"]
+    ports: ["4002:4002"]
+    depends_on: [server]
