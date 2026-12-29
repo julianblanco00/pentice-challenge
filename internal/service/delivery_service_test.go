@@ -42,6 +42,14 @@ type fakeDevice struct {
 	inFlight    int
 	maxInFlight int
 	onReceive   func(domain.Confirmation)
+	offline     bool
+}
+
+// SetOffline switches every send to fail (or succeed again) from now on.
+func (d *fakeDevice) SetOffline(offline bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.offline = offline
 }
 
 func (d *fakeDevice) Notify(ctx context.Context, endpoint string, c domain.Confirmation) error {
@@ -67,7 +75,10 @@ func (d *fakeDevice) Notify(ctx context.Context, endpoint string, c domain.Confi
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if call <= d.failFirst {
+	d.mu.Lock()
+	offline := d.offline
+	d.mu.Unlock()
+	if call <= d.failFirst || offline {
 		return errors.New("device offline")
 	}
 	if d.onReceive != nil {
@@ -123,10 +134,11 @@ func newHarnessWith(t *testing.T, p storage.Persister, device service.Notifier, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	deliveries := service.NewDeliveryService(repo, deviceRepo, device, cfg, slog.New(slog.DiscardHandler), time.Now)
+	log := slog.New(slog.DiscardHandler)
+	deliveries := service.NewDeliveryService(repo, deviceRepo, device, cfg, log, time.Now)
 	h := harness{
 		repo:       repo,
-		devices:    service.NewDeviceService(deviceRepo, time.Now),
+		devices:    service.NewDeviceService(deviceRepo, deliveries.Expedite, log, time.Now),
 		bookings:   service.NewBookingService(repo, fixedCodes("aaaaa", "bbbbb", "ccccc"), time.Now, deliveries.Wake),
 		deliveries: deliveries,
 	}
@@ -405,6 +417,130 @@ func TestBackoffStaysWithinMaxForHugeAttemptCounts(t *testing.T) {
 			})
 		})
 	}
+}
+
+var wakeConfig = service.DeliveryConfig{
+	PollInterval:   100 * time.Millisecond,
+	SendTimeout:    5 * time.Second,
+	BaseBackoff:    time.Second,
+	MaxBackoff:     2 * time.Second,
+	FastWindow:     5 * time.Minute,
+	SlowMaxBackoff: 15 * time.Minute,
+	Concurrency:    4,
+}
+
+func TestRegisteringAfterLongOfflineDeliversWithinSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := wakeConfig
+		device := &fakeDevice{}
+		device.SetOffline(true)
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		device.onReceive = func(c domain.Confirmation) {
+			if err := h.deliveries.Ack(context.Background(), c.Code); err != nil {
+				t.Error(err)
+			}
+		}
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if d := h.delivery(t, "R1"); d.Status != domain.DeliveryPending {
+			t.Fatalf("delivered while offline: %+v", d)
+		}
+
+		device.SetOffline(false)
+		registeredAt := time.Now()
+		h.register(t, ana, anaPhone)
+		within := 2*cfg.PollInterval + time.Second
+		time.Sleep(within)
+		synctest.Wait()
+		if d := h.delivery(t, "R1"); d.Status != domain.DeliveryDelivered || d.DeliveredAt.Sub(registeredAt) > within {
+			t.Fatalf("not delivered within seconds of registering: %+v", d)
+		}
+	})
+}
+
+func TestRegisteringDuringSendNeverOverlapsAndRetriesRightAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := wakeConfig
+		cfg.BaseBackoff, cfg.MaxBackoff = time.Minute, time.Minute
+		const delay = 3 * time.Second
+		device := &fakeDevice{delay: delay}
+		device.SetOffline(true)
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		h.startWorker(t)
+		start := time.Now()
+		h.book(t, "R1", ana)
+
+		time.Sleep(time.Second) // the first send is in flight
+		synctest.Wait()
+		h.register(t, ana, anaPhone)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		times := device.Times()
+		if len(times) < 2 {
+			t.Fatalf("no retry after the failed send: %d sends", len(times))
+		}
+		if gap := times[1].Sub(start.Add(delay)); gap > 2*cfg.PollInterval {
+			t.Fatalf("retry came %v after the failed send, want right after", gap)
+		}
+		if device.MaxInFlight() != 1 {
+			t.Fatalf("maxInFlight=%d", device.MaxInFlight())
+		}
+	})
+}
+
+func TestRegisteringOneGuestDoesNotBringForwardAnother(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := wakeConfig
+		// Every gap is at least 30 min (half of the 1h cap), so Bob's natural retry cannot fall in the ~10 min watched.
+		cfg.BaseBackoff, cfg.MaxBackoff, cfg.SlowMaxBackoff = time.Hour, time.Hour, time.Hour
+		device := &fakeDevice{}
+		device.SetOffline(true)
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		h.register(t, "bob@example.com", "http://bob-phone/notifications")
+		h.startWorker(t)
+		h.book(t, "R2", "bob@example.com")
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		callsBefore := device.Calls()
+
+		h.register(t, ana, anaPhone)
+		time.Sleep(2*cfg.PollInterval + time.Second)
+		synctest.Wait()
+		if d := h.delivery(t, "R2"); d.Status != domain.DeliveryPending || device.Calls() != callsBefore {
+			t.Fatalf("bob's delivery moved: status %v, calls %d -> %d", d.Status, callsBefore, device.Calls())
+		}
+	})
+}
+
+func TestRegisteringWithDifferentlyWrittenAddressStillExpedites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := wakeConfig
+		device := &fakeDevice{}
+		device.SetOffline(true)
+		h := newHarnessWith(t, storage.NewMemoryPersister(), device, true, cfg)
+		device.onReceive = func(c domain.Confirmation) {
+			if err := h.deliveries.Ack(context.Background(), c.Code); err != nil {
+				t.Error(err)
+			}
+		}
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+
+		device.SetOffline(false)
+		h.register(t, "  ANA@Example.com ", anaPhone)
+		time.Sleep(2*cfg.PollInterval + time.Second)
+		synctest.Wait()
+		if d := h.delivery(t, "R1"); d.Status != domain.DeliveryDelivered {
+			t.Fatalf("not expedited by a differently written address: %+v", d)
+		}
+	})
 }
 
 func TestEachGuestGetsTheirOwnDevice(t *testing.T) {

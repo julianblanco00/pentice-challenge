@@ -33,7 +33,7 @@ func New(ctx context.Context, p storage.Persister, cfg service.DeliveryConfig, l
 
 	deliveries := service.NewDeliveryService(bookingRepo, deviceRepo, notifier.NewWebhook(), cfg, log, time.Now)
 	bookings := service.NewBookingService(bookingRepo, domain.RandomCode, time.Now, deliveries.Wake)
-	devices := service.NewDeviceService(deviceRepo, time.Now)
+	devices := service.NewDeviceService(deviceRepo, deliveries.Expedite, log, time.Now)
 
 	return &App{
 		Handler: controller.NewRouter(

@@ -33,7 +33,7 @@ func newServer(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(controller.NewRouter(
 		controller.NewBookingController(bookings, log),
 		controller.NewDeliveryController(deliveries, log),
-		controller.NewDeviceController(service.NewDeviceService(deviceRepo, time.Now), log),
+		controller.NewDeviceController(service.NewDeviceService(deviceRepo, nil, log, time.Now), log),
 	))
 	t.Cleanup(srv.Close)
 	return srv

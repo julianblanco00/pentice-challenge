@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"sync"
@@ -57,6 +58,18 @@ func (s *DeliveryService) Wake() {
 	case s.wake <- struct{}{}:
 	default:
 	}
+}
+
+// Expedite makes the guest's pending deliveries due now and wakes the worker.
+func (s *DeliveryService) Expedite(ctx context.Context, guest string) error {
+	n, err := s.repo.ExpediteGuest(ctx, guest, s.now().UTC())
+	if err != nil {
+		return fmt.Errorf("expedite deliveries: %w", err)
+	}
+	if n > 0 {
+		s.Wake()
+	}
+	return nil
 }
 
 // Run delivers pending confirmations until ctx is cancelled, then waits for in-flight sends.
@@ -137,7 +150,12 @@ func (s *DeliveryService) send(ctx context.Context, b domain.Booking) {
 			return false // acked meanwhile: nothing to record
 		}
 		cur.Delivery.LeaseUntil = time.Time{} // the attempt is over: only backoff gates the next one
-		cur.Delivery.NextAttemptAt = s.now().UTC().Add(s.backoff(cur.CreatedAt, cur.Delivery.Attempts))
+		now := s.now().UTC()
+		next := now.Add(s.backoff(cur.CreatedAt, cur.Delivery.Attempts))
+		if cur.Delivery.NextAttemptAt.After(b.Delivery.NextAttemptAt) {
+			next = now // expedited mid-send: the schedule moved since the claim, so retry right away
+		}
+		cur.Delivery.NextAttemptAt = next
 		cur.Delivery.LastError = lastError
 		return true
 	})

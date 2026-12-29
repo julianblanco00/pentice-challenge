@@ -52,6 +52,19 @@ func (d Delivery) Due(now time.Time) bool {
 	return d.Status == DeliveryPending && !d.NextAttemptAt.After(now) && !d.LeaseUntil.After(now)
 }
 
+// Expedite makes a pending delivery due at now and reports whether it changed. A future
+// schedule is brought forward; a leased (in-flight) attempt has a past one, which is stamped
+// with now so the sender sees the move and retries right after. LeaseUntil is never touched.
+func (d *Delivery) Expedite(now time.Time) bool {
+	scheduledLater := d.NextAttemptAt.After(now)
+	inFlight := d.LeaseUntil.After(now) && d.NextAttemptAt.Before(now)
+	if d.Status == DeliveryPending && (scheduledLater || inFlight) {
+		d.NextAttemptAt = now
+		return true
+	}
+	return false
+}
+
 // MarkDelivered reports false if it was already delivered.
 func (d *Delivery) MarkDelivered(now time.Time) bool {
 	if d.Status == DeliveryDelivered {

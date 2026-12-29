@@ -143,6 +143,38 @@ func (r *BookingRepository) ListDueDeliveries(ctx context.Context, now time.Time
 	return due, nil
 }
 
+// ExpediteGuest expedites every delivery of the guest (matched by GuestKey), saves once, and
+// returns how many changed.
+func (r *BookingRepository) ExpediteGuest(ctx context.Context, guest string, now time.Time) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	key := domain.GuestKey(guest)
+	var next map[string]domain.Booking
+	changed := 0
+	for id, b := range r.byReservation {
+		if domain.GuestKey(b.Guest) != key || !b.Delivery.Expedite(now) {
+			continue
+		}
+		if next == nil {
+			next = maps.Clone(r.byReservation)
+		}
+		next[id] = b
+		changed++
+	}
+	if next == nil {
+		return 0, nil
+	}
+	if err := r.save(ctx, next); err != nil {
+		return 0, err
+	}
+	r.byReservation = next
+	return changed, nil
+}
+
 func (r *BookingRepository) save(ctx context.Context, m map[string]domain.Booking) error {
 	if err := storage.SaveJSON(ctx, r.persister, bookingsTable, m); err != nil {
 		return fmt.Errorf("save bookings: %w", err)
