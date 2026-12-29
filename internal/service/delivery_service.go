@@ -1,0 +1,188 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"pentice-booking/internal/domain"
+	"pentice-booking/internal/repository"
+)
+
+// Notifier sends a confirmation to the guest's device. A nil error means it was
+// handed over, not that the guest has it: only an ack marks it delivered.
+type Notifier interface {
+	Notify(ctx context.Context, endpoint string, c domain.Confirmation) error
+}
+
+type DeliveryConfig struct {
+	PollInterval time.Duration
+	SendTimeout  time.Duration
+	BaseBackoff  time.Duration
+	MaxBackoff   time.Duration
+	Concurrency  int
+}
+
+type DeliveryService struct {
+	repo     *repository.BookingRepository
+	devices  *repository.DeviceRepository
+	notifier Notifier
+	cfg      DeliveryConfig
+	log      *slog.Logger
+	now      func() time.Time
+	wake     chan struct{}
+}
+
+func NewDeliveryService(repo *repository.BookingRepository, devices *repository.DeviceRepository, notifier Notifier, cfg DeliveryConfig, log *slog.Logger, now func() time.Time) *DeliveryService {
+	return &DeliveryService{
+		repo:     repo,
+		devices:  devices,
+		notifier: notifier,
+		cfg:      cfg,
+		log:      log,
+		now:      now,
+		wake:     make(chan struct{}, 1),
+	}
+}
+
+// Wake makes the worker look for due deliveries now instead of at the next tick.
+func (s *DeliveryService) Wake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run delivers pending confirmations until ctx is cancelled, then waits for in-flight sends.
+func (s *DeliveryService) Run(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.PollInterval)
+	defer ticker.Stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	slots := make(chan struct{}, s.cfg.Concurrency)
+
+	for {
+		s.dispatchDue(ctx, &wg, slots)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.wake:
+		}
+	}
+}
+
+func (s *DeliveryService) dispatchDue(ctx context.Context, wg *sync.WaitGroup, slots chan struct{}) {
+	due, err := s.repo.ListDueDeliveries(ctx, s.now())
+	if err != nil {
+		s.log.Error("list due deliveries", "err", err)
+		return
+	}
+	for _, b := range due {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		claimed, err := s.claim(ctx, b.ReservationID)
+		if err != nil {
+			<-slots
+			if !errors.Is(err, errNotDue) {
+				s.log.Error("claim delivery", "reservationId", b.ReservationID, "err", err)
+			}
+			continue
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			s.send(ctx, claimed)
+		})
+	}
+}
+
+var errNotDue = errors.New("delivery not due")
+
+// claim schedules the next attempt before sending, so a crash mid-send still leaves
+// a retry scheduled. Scheduling past SendTimeout means two sends of one booking never overlap.
+func (s *DeliveryService) claim(ctx context.Context, reservationID string) (domain.Booking, error) {
+	return s.repo.Update(ctx, reservationID, func(b *domain.Booking) error {
+		now := s.now().UTC()
+		if b.Delivery.Status != domain.DeliveryPending || b.Delivery.NextAttemptAt.After(now) {
+			return errNotDue
+		}
+		b.Delivery.Attempts++
+		b.Delivery.NextAttemptAt = now.Add(s.cfg.SendTimeout + s.backoff(b.Delivery.Attempts))
+		return nil
+	})
+}
+
+func (s *DeliveryService) send(ctx context.Context, b domain.Booking) {
+	sendCtx, cancel := context.WithTimeout(ctx, s.cfg.SendTimeout)
+	defer cancel()
+	// Looked up on every attempt, so a guest who registers or switches phones gets the next retry.
+	device, sendErr := s.devices.FindByGuest(sendCtx, b.Guest)
+	if sendErr == nil {
+		sendErr = s.notifier.Notify(sendCtx, device.Endpoint, b.Confirmation())
+	}
+
+	log := s.log.With("reservationId", b.ReservationID, "attempt", b.Delivery.Attempts, "nextAttemptAt", b.Delivery.NextAttemptAt)
+	if sendErr != nil {
+		log.Warn("delivery attempt failed", "err", sendErr)
+	} else {
+		log.Info("confirmation sent, awaiting ack")
+	}
+
+	lastError := ""
+	if sendErr != nil {
+		lastError = sendErr.Error()
+	}
+	_, err := s.repo.Update(context.WithoutCancel(ctx), b.ReservationID, func(cur *domain.Booking) error {
+		if cur.Delivery.Status != domain.DeliveryPending {
+			return errNotDue // acked meanwhile: nothing to record
+		}
+		cur.Delivery.LastError = lastError
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNotDue) {
+		log.Error("record delivery attempt", "err", err)
+	}
+}
+
+// backoff is exponential with jitter, capped at MaxBackoff. Jitter spreads retries
+// so devices coming back online at once don't all get hit at the same instant.
+func (s *DeliveryService) backoff(attempt int) time.Duration {
+	d := s.cfg.MaxBackoff
+	if shift := attempt - 1; shift < 30 {
+		d = min(s.cfg.BaseBackoff<<shift, s.cfg.MaxBackoff)
+	}
+	return d/2 + rand.N(d/2+1)
+}
+
+// Ack marks the confirmation as delivered. Repeated acks are accepted and change nothing.
+func (s *DeliveryService) Ack(ctx context.Context, code string) error {
+	b, err := s.repo.FindByCode(ctx, code)
+	if err != nil {
+		return err
+	}
+	_, err = s.repo.Update(ctx, b.ReservationID, func(cur *domain.Booking) error {
+		if cur.Delivery.Status == domain.DeliveryDelivered {
+			return errAlreadyDelivered
+		}
+		now := s.now().UTC()
+		cur.Delivery.Status = domain.DeliveryDelivered
+		cur.Delivery.DeliveredAt = &now
+		cur.Delivery.LastError = ""
+		return nil
+	})
+	if errors.Is(err, errAlreadyDelivered) {
+		return nil
+	}
+	if err == nil {
+		s.log.Info("confirmation acknowledged", "reservationId", b.ReservationID, "attempts", b.Delivery.Attempts)
+	}
+	return err
+}
+
+var errAlreadyDelivered = errors.New("already delivered")

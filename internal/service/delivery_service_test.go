@@ -1,0 +1,302 @@
+package service_test
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"pentice-booking/internal/domain"
+	"pentice-booking/internal/repository"
+	"pentice-booking/internal/service"
+	"pentice-booking/internal/storage"
+)
+
+var testConfig = service.DeliveryConfig{
+	PollInterval: time.Second,
+	SendTimeout:  2 * time.Second,
+	BaseBackoff:  time.Second,
+	MaxBackoff:   8 * time.Second,
+	Concurrency:  4,
+}
+
+const (
+	ana      = "ana@example.com"
+	anaPhone = "http://ana-phone/notifications"
+)
+
+// fakeDevice records sends. It fails the first failFirst calls and can be slow.
+type fakeDevice struct {
+	mu          sync.Mutex
+	calls       int
+	sentTo      map[string]string // code -> endpoint
+	failFirst   int
+	delay       time.Duration
+	inFlight    int
+	maxInFlight int
+	onReceive   func(domain.Confirmation)
+}
+
+func (d *fakeDevice) Notify(ctx context.Context, endpoint string, c domain.Confirmation) error {
+	d.mu.Lock()
+	d.calls++
+	call := d.calls
+	if d.sentTo == nil {
+		d.sentTo = map[string]string{}
+	}
+	d.sentTo[c.Code] = endpoint
+	d.inFlight++
+	d.maxInFlight = max(d.maxInFlight, d.inFlight)
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.inFlight--
+		d.mu.Unlock()
+	}()
+
+	select {
+	case <-time.After(d.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if call <= d.failFirst {
+		return errors.New("device offline")
+	}
+	if d.onReceive != nil {
+		d.onReceive(c)
+	}
+	return nil
+}
+
+func (d *fakeDevice) Calls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+func (d *fakeDevice) MaxInFlight() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.maxInFlight
+}
+
+func (d *fakeDevice) SentTo(code string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sentTo[code]
+}
+
+type harness struct {
+	repo       *repository.BookingRepository
+	devices    *service.DeviceService
+	bookings   *service.BookingService
+	deliveries *service.DeliveryService
+}
+
+// newHarness wires the services on p. Ana's phone is registered unless the test opts out.
+func newHarness(t *testing.T, p storage.Persister, device service.Notifier, registerAna bool) harness {
+	t.Helper()
+	repo, err := repository.OpenBookingRepository(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceRepo, err := repository.OpenDeviceRepository(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliveries := service.NewDeliveryService(repo, deviceRepo, device, testConfig, slog.New(slog.DiscardHandler), time.Now)
+	h := harness{
+		repo:       repo,
+		devices:    service.NewDeviceService(deviceRepo, time.Now),
+		bookings:   service.NewBookingService(repo, fixedCodes("aaaaa", "bbbbb", "ccccc"), time.Now, deliveries.Wake),
+		deliveries: deliveries,
+	}
+	if registerAna {
+		h.register(t, ana, anaPhone)
+	}
+	return h
+}
+
+func (h harness) register(t *testing.T, guest, endpoint string) {
+	t.Helper()
+	if _, err := h.devices.Register(t.Context(), guest, endpoint); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startWorker runs the delivery worker until the test ends.
+func (h harness) startWorker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.deliveries.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func (h harness) book(t *testing.T, reservationID, guest string) domain.Booking {
+	t.Helper()
+	b, _, err := h.bookings.Create(t.Context(), service.CreateBookingInput{ReservationID: reservationID, Guest: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (h harness) delivery(t *testing.T, reservationID string) domain.Delivery {
+	t.Helper()
+	b, err := h.repo.FindByReservation(t.Context(), reservationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Delivery
+}
+
+func TestKeepsRetryingUntilAcked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		device := &fakeDevice{failFirst: 3}
+		h := newHarness(t, storage.NewMemoryPersister(), device, true)
+		h.startWorker(t)
+		b := h.book(t, "R1", ana)
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if d := h.delivery(t, "R1"); d.Status != domain.DeliveryPending || device.Calls() < 5 || d.Attempts != device.Calls() {
+			t.Fatalf("without ack: status=%s attempts=%d calls=%d", d.Status, d.Attempts, device.Calls())
+		}
+
+		if err := h.deliveries.Ack(t.Context(), b.Code); err != nil {
+			t.Fatal(err)
+		}
+		callsAtAck := device.Calls()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if d := h.delivery(t, "R1"); d.Status != domain.DeliveryDelivered || d.DeliveredAt == nil {
+			t.Fatalf("after ack: %+v", d)
+		}
+		if device.Calls() != callsAtAck {
+			t.Fatalf("kept sending after ack: %d -> %d", callsAtAck, device.Calls())
+		}
+	})
+}
+
+func TestDeviceThatAcksGetsOneSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		device := &fakeDevice{}
+		h := newHarness(t, storage.NewMemoryPersister(), device, true)
+		device.onReceive = func(c domain.Confirmation) {
+			if err := h.deliveries.Ack(context.Background(), c.Code); err != nil {
+				t.Error(err)
+			}
+		}
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if device.Calls() != 1 {
+			t.Fatalf("want 1 send, got %d", device.Calls())
+		}
+		if d := h.delivery(t, "R1"); d.Status != domain.DeliveryDelivered || d.LastError != "" {
+			t.Fatalf("delivery: %+v", d)
+		}
+	})
+}
+
+func TestSendsToOneDeviceNeverOverlap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		device := &fakeDevice{delay: time.Hour} // every send hangs until SendTimeout
+		h := newHarness(t, storage.NewMemoryPersister(), device, true)
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if device.Calls() < 3 || device.MaxInFlight() != 1 {
+			t.Fatalf("calls=%d maxInFlight=%d", device.Calls(), device.MaxInFlight())
+		}
+		if d := h.delivery(t, "R1"); d.LastError == "" {
+			t.Fatal("timed-out attempt left no error recorded")
+		}
+	})
+}
+
+func TestEachGuestGetsTheirOwnDevice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		device := &fakeDevice{}
+		h := newHarness(t, storage.NewMemoryPersister(), device, true)
+		h.register(t, "bob@example.com", "http://bob-phone/notifications")
+		h.startWorker(t)
+		anas := h.book(t, "R1", ana)
+		bobs := h.book(t, "R2", "Bob@Example.com")
+
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if got := device.SentTo(anas.Code); got != anaPhone {
+			t.Errorf("ana's confirmation went to %q", got)
+		}
+		if got := device.SentTo(bobs.Code); got != "http://bob-phone/notifications" {
+			t.Errorf("bob's confirmation went to %q", got)
+		}
+	})
+}
+
+func TestWaitsUntilGuestRegistersADevice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		device := &fakeDevice{}
+		h := newHarness(t, storage.NewMemoryPersister(), device, false)
+		h.startWorker(t)
+		h.book(t, "R1", ana)
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		d := h.delivery(t, "R1")
+		if device.Calls() != 0 || d.Attempts == 0 || !strings.Contains(d.LastError, "no registered device") {
+			t.Fatalf("before registering: calls=%d delivery=%+v", device.Calls(), d)
+		}
+
+		h.register(t, ana, anaPhone)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if device.SentTo("aaaaa") != anaPhone {
+			t.Fatal("not delivered after the guest registered a device")
+		}
+	})
+}
+
+func TestResumesPendingDeliveriesAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := storage.NewMemoryPersister()
+		newHarness(t, p, &fakeDevice{}, true).book(t, "R1", ana) // stored, never sent: server "crashed"
+
+		device := &fakeDevice{}
+		h := newHarness(t, p, device, false) // device registration was persisted too
+		h.startWorker(t)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if device.Calls() == 0 {
+			t.Fatal("pending delivery not resumed after restart")
+		}
+	})
+}
+
+func TestAckIsIdempotent(t *testing.T) {
+	h := newHarness(t, storage.NewMemoryPersister(), &fakeDevice{}, true)
+	b := h.book(t, "R1", ana)
+	for range 2 {
+		if err := h.deliveries.Ack(t.Context(), b.Code); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.deliveries.Ack(t.Context(), "zzzzz"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown code: want ErrNotFound, got %v", err)
+	}
+}

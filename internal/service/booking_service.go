@@ -1,0 +1,67 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"pentice-booking/internal/domain"
+	"pentice-booking/internal/repository"
+)
+
+const maxCodeAttempts = 10
+
+type BookingService struct {
+	repo      *repository.BookingRepository
+	newCode   domain.CodeGenerator
+	now       func() time.Time
+	onCreated func() // wakes the delivery worker; may be nil
+}
+
+func NewBookingService(repo *repository.BookingRepository, newCode domain.CodeGenerator, now func() time.Time, onCreated func()) *BookingService {
+	return &BookingService{repo: repo, newCode: newCode, now: now, onCreated: onCreated}
+}
+
+// CreateBookingInput must already be validated by the caller.
+type CreateBookingInput struct {
+	ReservationID string
+	Guest         string
+}
+
+// Create is idempotent per reservation: a repeated call returns the existing booking with created=false.
+func (s *BookingService) Create(ctx context.Context, in CreateBookingInput) (domain.Booking, bool, error) {
+	for range maxCodeAttempts {
+		code, err := s.newCode()
+		if err != nil {
+			return domain.Booking{}, false, fmt.Errorf("generate code: %w", err)
+		}
+		now := s.now().UTC()
+		b := domain.Booking{
+			Code:          code,
+			ReservationID: in.ReservationID,
+			Guest:         in.Guest,
+			CreatedAt:     now,
+			Delivery:      domain.Delivery{Status: domain.DeliveryPending, NextAttemptAt: now},
+		}
+		err = s.repo.Create(ctx, b)
+		switch {
+		case err == nil:
+			if s.onCreated != nil {
+				s.onCreated()
+			}
+			return b, true, nil
+		case errors.Is(err, domain.ErrCodeTaken):
+			continue
+		case errors.Is(err, domain.ErrReservationExists):
+			existing, err := s.repo.FindByReservation(ctx, in.ReservationID)
+			if err != nil {
+				return domain.Booking{}, false, fmt.Errorf("load existing booking: %w", err)
+			}
+			return existing, false, nil
+		default:
+			return domain.Booking{}, false, fmt.Errorf("insert booking: %w", err)
+		}
+	}
+	return domain.Booking{}, false, domain.ErrCodeSpaceExhausted
+}
