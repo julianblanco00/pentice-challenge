@@ -28,6 +28,17 @@ var fastRetries = service.DeliveryConfig{
 	Concurrency:  4,
 }
 
+// wakeRetries keeps the fast phase short and the slow phase minutes long, so only a re-registration can deliver quickly.
+var wakeRetries = service.DeliveryConfig{
+	PollInterval:   10 * time.Millisecond,
+	SendTimeout:    200 * time.Millisecond,
+	BaseBackoff:    20 * time.Millisecond,
+	MaxBackoff:     20 * time.Millisecond,
+	FastWindow:     300 * time.Millisecond,
+	SlowMaxBackoff: time.Minute,
+	Concurrency:    4,
+}
+
 type phone struct {
 	dev   *device.Device
 	inbox *device.Inbox
@@ -112,6 +123,57 @@ func TestGuestSeesOneNotificationDespiteRetries(t *testing.T) {
 
 	assertLookup(t, server.URL, anas, "a***@example.com", "ana@example.com")
 	assertLookup(t, server.URL, bobs, "b***@example.com", "bob@example.com")
+}
+
+// A phone that was offline past the fast window gets its confirmation right after it re-registers.
+func TestReconnectedPhoneIsDeliveredWithoutWaitingForSlowRetry(t *testing.T) {
+	a, err := app.New(t.Context(), storage.NewMemoryPersister(), wakeRetries, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(a.Handler)
+	t.Cleanup(server.Close)
+	go a.Deliveries.Run(t.Context())
+
+	cara := startPhone(t, server.URL, nil)
+	if err := device.Register(t.Context(), server.URL, "cara@example.com", cara.url); err != nil {
+		t.Fatal(err)
+	}
+	cara.dev.SetOnline(false)
+
+	resp, err := http.Post(server.URL+"/bookings", "application/json", strings.NewReader(`{"reservationId":"R3","guest":"cara@example.com"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	time.Sleep(time.Second) // past FastWindow, next retry is minutes away
+
+	before, err := a.Bookings.FindByReservation(t.Context(), "R3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Delivery.Status != domain.DeliveryPending || before.Delivery.Attempts < 1 {
+		t.Fatalf("before re-registering, want pending with >=1 failed attempt, got %+v", before.Delivery)
+	}
+
+	cara.dev.SetOnline(true)
+	if err := device.Register(t.Context(), server.URL, "cara@example.com", cara.url); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b, err := a.Bookings.FindByReservation(t.Context(), "R3")
+		if err == nil && b.Delivery.Status == domain.DeliveryDelivered {
+			assertInbox(t, "cara", cara, b.Code)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("R3 not delivered within 2s of re-registering: %+v", b.Delivery)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func assertLookup(t *testing.T, baseURL string, b domain.Booking, wantGuest, rawEmail string) {

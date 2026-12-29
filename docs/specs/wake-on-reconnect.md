@@ -64,14 +64,17 @@ Good tests here check behavior from outside: when sends happen, how many, and wh
 - internal/repository/booking_repository.go ExpediteGuest via DeviceService.Register (danger Warning, slice 3): unauthenticated PUT /devices lets anyone who knows a guest contact bypass that guest's backoff and force sends plus a file rewrite. Accepted: the spec sanctions it ("the server makes that guest's pending deliveries due immediately"); lease untouched, guest-scoped, no-op when nothing pending. Slice 4 adds it to README NOT BUILT with a per-guest expedite cooldown as the fix.
 - internal/service/device_service.go (standards, slice 3): NewDeviceService takes a bare `func(ctx, guest) error` callback (nil in controller tests). Accepted: the spec prescribes this callback shape.
 - internal/service/delivery_service_test.go (standards, slice 3): ack-on-receive block and the `2*PollInterval + 1s` settle bound repeat across tests. Accepted: test-style nits, same kind as slice 2.
+- cmd/guest-device/main.go (standards+spec, slice 4): registerUntilDone called twice with the same five arguments; the reconnect wiring in cmd has no unit test. Accepted: cosmetic; the spec only asks for the e2e test and cmd has no test files.
+- internal/app/app_test.go (standards+spec, slice 4): booking/poll code repeats the other e2e test; real-clock 1s sleep and 2s deadline. Accepted: test-style nit; real HTTP can't use synctest (CLAUDE.md), and the margin against the 1-minute slow backoff is large.
 
 ## Checklist
 
 - [x] 1. Separate lease from backoff (`LeaseUntil`), behavior unchanged; backoff-cap overflow test.
 - [x] 2. Slow phase: `FastWindow` + `SlowMaxBackoff`, server defaults 5 min / 15 min, phase tests.
 - [x] 3. Expedite on registration: repository operation, `DeliveryService.Expedite`, `DeviceService` callback, wiring, expedite-during-send rule; acceptance test (10 min offline → delivered in seconds), no-overlap and other-guest tests.
-- [ ] 4. Simulator re-registers on reconnect; end-to-end test of the reconnect; README updates (ASSUMPTIONS, NOT BUILT scale paragraph).
+- [x] 4. Simulator re-registers on reconnect; end-to-end test of the reconnect; README updates (ASSUMPTIONS, NOT BUILT scale paragraph).
 
 ## Flow Log
 1. Separate lease from backoff | risk: medium | rounds: 2 | review: fixed lease-not-cleared (no test caught it); accepted harness dup, placement, old-data test | verifier: 47/47, 67 incl. subtests | Jira: n/a | commit: d3e2866 | next: item 2 slow phase
 2. Slow phase | risk: medium | rounds: 1 | review: accepted test-style nits, zero-value edge cases | verifier: 50/50, 70 incl. subtests | Jira: n/a | commit: fd8be8a | next: item 3 expedite on registration
+3. Expedite on registration | risk: medium | rounds: 3 | review: fixed spec in-flight signal (spec corrected), 2 untested reqs, flaky test, readability; accepted unauth-expedite warning (README in 4), bare callback, test nits | verifier: 56/56, 83 incl. subtests, service 10/10 | Jira: n/a | commit: e56744e | next: item 4 simulator + e2e + README

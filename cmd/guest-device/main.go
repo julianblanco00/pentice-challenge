@@ -68,7 +68,12 @@ func run(log *slog.Logger, cfg config) error {
 
 	if cfg.offlineFor > 0 {
 		dev.SetOnline(false)
-		time.AfterFunc(cfg.offlineFor, func() { dev.SetOnline(true) })
+		// Coming back online re-registers, like the app's connectivity callback.
+		timer := time.AfterFunc(cfg.offlineFor, func() {
+			dev.SetOnline(true)
+			registerUntilDone(ctx, log, cfg.serverURL, cfg.guest, cfg.endpoint)
+		})
+		defer timer.Stop()
 	}
 
 	go registerUntilDone(ctx, log, cfg.serverURL, cfg.guest, cfg.endpoint)
