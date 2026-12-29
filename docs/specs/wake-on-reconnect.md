@@ -78,3 +78,6 @@ Good tests here check behavior from outside: when sends happen, how many, and wh
 1. Separate lease from backoff | risk: medium | rounds: 2 | review: fixed lease-not-cleared (no test caught it); accepted harness dup, placement, old-data test | verifier: 47/47, 67 incl. subtests | Jira: n/a | commit: d3e2866 | next: item 2 slow phase
 2. Slow phase | risk: medium | rounds: 1 | review: accepted test-style nits, zero-value edge cases | verifier: 50/50, 70 incl. subtests | Jira: n/a | commit: fd8be8a | next: item 3 expedite on registration
 3. Expedite on registration | risk: medium | rounds: 3 | review: fixed spec in-flight signal (spec corrected), 2 untested reqs, flaky test, readability; accepted unauth-expedite warning (README in 4), bare callback, test nits | verifier: 56/56, 83 incl. subtests, service 10/10 | Jira: n/a | commit: e56744e | next: item 4 simulator + e2e + README
+4. Simulator + e2e + README | risk: low | rounds: 2 | review: fixed weak precondition assert; accepted dup args, real-clock e2e | verifier: 57/57, 84 incl. subtests, app 5/5, service 10/10, binaries re-register | Jira: n/a | commit: 2320343 | next: final review (README stays uncommitted draft)
+
+Final review: APPROVE (warnings: a reconnect during a successful send can cause one extra resend, deduped by the device; the claim-instant edge documented in the slice-3 correction)
