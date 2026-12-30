@@ -32,3 +32,29 @@ func TestMaskContact(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeEmail(t *testing.T) {
+	for in, want := range map[string]string{"ana@example.com": "ana@example.com", " Ana@Example.com ": "ana@example.com"} {
+		if got, err := domain.NormalizeEmail(in); err != nil || got != want {
+			t.Errorf("NormalizeEmail(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "ana", "ana@", "a@b@c", "Ana <ana@example.com>", "+5491122334455"} {
+		if got, err := domain.NormalizeEmail(in); err == nil {
+			t.Errorf("NormalizeEmail(%q) = %q, want error", in, got)
+		}
+	}
+}
+
+func TestNormalizePhone(t *testing.T) {
+	for in, want := range map[string]string{"+54 9 11 2233-4455": "+5491122334455", "5491122334455": "+5491122334455", "+1 (555) 010-9999": "+15550109999"} {
+		if got, err := domain.NormalizePhone(in); err != nil || got != want {
+			t.Errorf("NormalizePhone(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "+12345", "+1234567890123456", "+54 abc 1122334455", "ana@example.com"} {
+		if got, err := domain.NormalizePhone(in); err == nil {
+			t.Errorf("NormalizePhone(%q) = %q, want error", in, got)
+		}
+	}
+}
