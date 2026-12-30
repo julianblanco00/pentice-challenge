@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"pentice-booking/internal/controller"
+	"pentice-booking/internal/domain"
 	"pentice-booking/internal/notifier"
 	"pentice-booking/internal/repository"
 	"pentice-booking/internal/service"
@@ -34,6 +35,22 @@ func newServerWith(t *testing.T, misses *controller.MissLimiter) *httptest.Serve
 
 func newHandler(t *testing.T, misses *controller.MissLimiter) http.Handler {
 	t.Helper()
+	h, _ := newHandlerAndRepo(t, misses)
+	return h
+}
+
+// newServerAndRepo also returns the repository, to put a booking in a state HTTP can't reach,
+// such as a send in flight.
+func newServerAndRepo(t *testing.T) (*httptest.Server, *repository.BookingRepository) {
+	t.Helper()
+	h, repo := newHandlerAndRepo(t, controller.NewMissLimiter(100, time.Minute, time.Now))
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv, repo
+}
+
+func newHandlerAndRepo(t *testing.T, misses *controller.MissLimiter) (http.Handler, *repository.BookingRepository) {
+	t.Helper()
 	repo, err := repository.OpenBookingRepository(t.Context(), storage.NewMemoryPersister())
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +66,7 @@ func newHandler(t *testing.T, misses *controller.MissLimiter) http.Handler {
 		controller.NewBookingController(bookings, misses, log),
 		controller.NewDeliveryController(deliveries, receiptSecret, log),
 		controller.NewDeviceController(service.NewDeviceService(deviceRepo, nil, log, time.Now), log),
-	)
+	), repo
 }
 
 func post(t *testing.T, srv *httptest.Server, body string) (int, string) {
@@ -417,7 +434,7 @@ func TestBlankContactFieldsCountAsAbsent(t *testing.T) {
 	}
 }
 
-func postReceipt(t *testing.T, srv *httptest.Server, path, body, signature string) (int, string) {
+func postReceipt(t *testing.T, srv *httptest.Server, path, body, signature string) (int, http.Header, string) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
 	req.Header.Set(notifier.SignatureHeader, signature)
@@ -427,7 +444,7 @@ func postReceipt(t *testing.T, srv *httptest.Server, path, body, signature strin
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(b)
+	return resp.StatusCode, resp.Header, string(b)
 }
 
 func TestReceiptMustBeSignedAndUnknownOnesAreIgnored(t *testing.T) {
@@ -436,22 +453,69 @@ func TestReceiptMustBeSignedAndUnknownOnesAreIgnored(t *testing.T) {
 	body := `{"id":"sms_1","status":"delivered"}`
 	sig := notifier.Sign(receiptSecret, []byte(body))
 
-	if status, _ := postReceipt(t, srv, "/receipts/R1", body, "deadbeef"); status != http.StatusUnauthorized {
+	if status, _, _ := postReceipt(t, srv, "/receipts/R1", body, "deadbeef"); status != http.StatusUnauthorized {
 		t.Fatalf("bad signature: want 401, got %d", status)
 	}
-	if status, _ := postReceipt(t, srv, "/receipts/R1", body, ""); status != http.StatusUnauthorized {
+	if status, _, _ := postReceipt(t, srv, "/receipts/R1", body, ""); status != http.StatusUnauthorized {
 		t.Fatalf("no signature: want 401, got %d", status)
 	}
 	bad := `{"id":"sms_1","status":"read"}`
-	if status, _ := postReceipt(t, srv, "/receipts/R1", bad, notifier.Sign(receiptSecret, []byte(bad))); status != http.StatusBadRequest {
+	if status, _, _ := postReceipt(t, srv, "/receipts/R1", bad, notifier.Sign(receiptSecret, []byte(bad))); status != http.StatusBadRequest {
 		t.Fatalf("bad status: want 400, got %d", status)
 	}
 	for _, path := range []string{"/receipts/R1", "/receipts/R404"} {
-		if status, resp := postReceipt(t, srv, path, body, sig); status != http.StatusOK || !strings.Contains(resp, "ignored") {
+		if status, _, resp := postReceipt(t, srv, path, body, sig); status != http.StatusOK || !strings.Contains(resp, "ignored") {
 			t.Fatalf("%s unknown message: want 200 ignored, got %d %s", path, status, resp)
 		}
 	}
 	if _, body := get(t, srv, "/a2b34"); !strings.Contains(body, `"sms":{"status":"pending"`) {
 		t.Fatalf("an ignored receipt changed the booking: %s", body)
+	}
+}
+
+// startSend leases the booking's SMS channel, as the worker does while the provider call runs.
+func startSend(t *testing.T, repo *repository.BookingRepository, reservationID string) {
+	t.Helper()
+	if _, _, err := repo.Update(t.Context(), reservationID, func(b *domain.Booking) bool {
+		b.Deliveries.SMS.LeaseUntil = time.Now().Add(time.Minute)
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChangeContactDuringASendAsksToRetry(t *testing.T) {
+	srv, repo := newServerAndRepo(t)
+	post(t, srv, `{"reservationId":"R1","guest":"ana","phone":"+5491111111111"}`)
+	startSend(t, repo, "R1")
+
+	status, header, resp := put(t, srv, "/bookings/R1/contact", `{"phone":"+5492222222222"}`)
+	if status != http.StatusConflict || header.Get("Retry-After") == "" {
+		t.Fatalf("want 409 with Retry-After, got %d %q %s", status, header.Get("Retry-After"), resp)
+	}
+}
+
+func TestReceiptBeforeItsSendIsRecordedAsksToRetry(t *testing.T) {
+	srv, repo := newServerAndRepo(t)
+	post(t, srv, `{"reservationId":"R1","guest":"ana","phone":"+5491111111111"}`)
+	startSend(t, repo, "R1")
+
+	body := `{"id":"sms_1","status":"delivered"}`
+	status, header, resp := postReceipt(t, srv, "/receipts/R1", body, notifier.Sign(receiptSecret, []byte(body)))
+	if status != http.StatusServiceUnavailable || header.Get("Retry-After") == "" {
+		t.Fatalf("want 503 with Retry-After, got %d %q %s", status, header.Get("Retry-After"), resp)
+	}
+}
+
+func TestRepeatedCreateKeepsTheContactsItWasCreatedWith(t *testing.T) {
+	srv := newServer(t)
+	post(t, srv, `{"reservationId":"R1","guest":"ana","phone":"+5491111111111"}`)
+
+	status, resp := post(t, srv, `{"reservationId":"R1","guest":"ana","phone":"+5492222222222","email":"ana@example.com"}`)
+	if status != http.StatusOK || strings.Contains(resp, `"email"`) {
+		t.Fatalf("repeated POST: status %d, body %s", status, resp)
+	}
+	if _, body := get(t, srv, "/a2b34"); !strings.Contains(body, `"to":"+***11"`) {
+		t.Fatalf("repeated POST changed the phone: %s", body)
 	}
 }

@@ -384,7 +384,7 @@ The first idea was to resolve the contact right before each send. Then we found 
 
 ### How I verified it
 
-- `go test -race` on every change; 100 tests (136 with subtests), timing-sensitive packages re-run 5–10 times to rule out flakiness.
+- `go test -race` on every change; 103 tests (139 with subtests), timing-sensitive packages re-run 5–10 times to rule out flakiness.
 - `testing/synctest` (virtual clock) to test minutes of retries deterministically.
 - End-to-end tests with a real server and real devices over HTTP: lost acks plus a device that starts offline (each guest ends with exactly one notification, and `GET /{code}` shows `delivered` with a masked contact), and a phone that is offline past the fast phase, reconnects and gets its confirmation within about a second.
 - Manual runs of the binaries with chaos flags.
