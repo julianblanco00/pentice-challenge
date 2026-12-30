@@ -127,7 +127,7 @@ func (r *BookingRepository) updateLocked(ctx context.Context, reservationID stri
 	return b, true, nil
 }
 
-// ListDueDeliveries returns pending deliveries whose next attempt is at or before now.
+// ListDueDeliveries returns the bookings with a channel whose next attempt is at or before now.
 func (r *BookingRepository) ListDueDeliveries(ctx context.Context, now time.Time) ([]domain.Booking, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -136,14 +136,14 @@ func (r *BookingRepository) ListDueDeliveries(ctx context.Context, now time.Time
 	defer r.mu.RUnlock()
 	var due []domain.Booking
 	for _, b := range r.byReservation {
-		if b.Delivery.Due(now) {
+		if b.HasDue(now) {
 			due = append(due, b)
 		}
 	}
 	return due, nil
 }
 
-// ExpediteGuest expedites every delivery of the guest (matched by GuestKey), saves once, and
+// ExpediteGuest expedites the guest's in-app deliveries (matched by GuestKey), saves once, and
 // returns how many changed.
 func (r *BookingRepository) ExpediteGuest(ctx context.Context, guest string, now time.Time) (int, error) {
 	r.mu.Lock()
@@ -156,7 +156,7 @@ func (r *BookingRepository) ExpediteGuest(ctx context.Context, guest string, now
 	var next map[string]domain.Booking
 	changed := 0
 	for id, b := range r.byReservation {
-		if domain.GuestKey(b.Guest) != key || !b.Delivery.Expedite(now) {
+		if domain.GuestKey(b.Guest) != key || !b.Deliveries.App.Expedite(now) {
 			continue
 		}
 		if next == nil {

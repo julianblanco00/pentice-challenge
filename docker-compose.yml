@@ -1,9 +1,26 @@
-# docker compose up --build: the server and two simulated phones. Carla's phone starts later (see README).
+# docker compose up --build: the server, the simulated SMS/email provider and two simulated phones
+# running the app. Carla's phone starts later (see README).
+x-secret: &secret
+  PROVIDER_SECRET: dev-only-secret # shared by the server and the provider to sign receipts
+
 services:
   server:
     build: .
     image: pentice-booking
     ports: ["3000:3000"]
+    environment:
+      <<: *secret
+      PUBLIC_URL: http://server:3000
+      PROVIDER_URL: http://provider:3001
+    depends_on: [provider]
+
+  # Stands in for Twilio and SendGrid: delivers SMS and email to inboxes and posts signed receipts.
+  provider:
+    build: .
+    image: pentice-booking
+    entrypoint: ["provider"]
+    environment: *secret
+    ports: ["3001:3001"]
 
   # Ana's phone: loses 70% of its acks, so the server resends and the phone must dedup.
   ana:

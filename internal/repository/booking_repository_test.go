@@ -91,7 +91,7 @@ func TestUpdateAndListDue(t *testing.T) {
 	now := time.Now()
 	repo := openRepo(t, storage.NewMemoryPersister())
 	for id, next := range map[string]time.Time{"due": now, "later": now.Add(time.Hour)} {
-		b := domain.Booking{Code: id[:1] + "aaaa", ReservationID: id, Delivery: domain.Delivery{Status: domain.DeliveryPending, NextAttemptAt: next}}
+		b := domain.Booking{Code: id[:1] + "aaaa", ReservationID: id, Deliveries: domain.Deliveries{App: domain.Delivery{Status: domain.DeliveryPending, NextAttemptAt: next}}}
 		if err := repo.Create(ctx, b); err != nil {
 			t.Fatal(err)
 		}
@@ -102,7 +102,7 @@ func TestUpdateAndListDue(t *testing.T) {
 	}
 
 	if _, changed, err := repo.Update(ctx, "due", func(b *domain.Booking) bool {
-		b.Delivery.Status = domain.DeliveryDelivered
+		b.Deliveries.App.Status = domain.DeliveryDelivered
 		return true
 	}); err != nil || !changed {
 		t.Fatalf("update: %v %v", changed, err)
@@ -112,12 +112,12 @@ func TestUpdateAndListDue(t *testing.T) {
 	}
 
 	if _, changed, err := repo.Update(ctx, "later", func(b *domain.Booking) bool {
-		b.Delivery.Attempts = 99
+		b.Deliveries.App.Attempts = 99
 		return false
 	}); err != nil || changed {
 		t.Fatalf("want no change and no error, got %v %v", changed, err)
 	}
-	if b, _ := repo.FindByReservation(ctx, "later"); b.Delivery.Attempts != 0 {
+	if b, _ := repo.FindByReservation(ctx, "later"); b.Deliveries.App.Attempts != 0 {
 		t.Fatal("aborted update was applied")
 	}
 }
@@ -131,12 +131,12 @@ func TestFailedUpdateKeepsPreviousState(t *testing.T) {
 	}
 	p.fail = true
 	if _, _, err := repo.Update(ctx, "R1", func(b *domain.Booking) bool {
-		b.Delivery.Attempts = 1
+		b.Deliveries.App.Attempts = 1
 		return true
 	}); err == nil {
 		t.Fatal("want save error")
 	}
-	if b, _ := repo.FindByReservation(ctx, "R1"); b.Delivery.Attempts != 0 {
+	if b, _ := repo.FindByReservation(ctx, "R1"); b.Deliveries.App.Attempts != 0 {
 		t.Fatal("failed update kept in memory")
 	}
 }
@@ -148,13 +148,13 @@ func TestUpdateByCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, changed, err := repo.UpdateByCode(ctx, "aaaaa", func(b *domain.Booking) bool {
-		b.Delivery.Attempts = 3
+		b.Deliveries.App.Attempts = 3
 		return true
 	})
-	if err != nil || !changed || b.Delivery.Attempts != 3 {
+	if err != nil || !changed || b.Deliveries.App.Attempts != 3 {
 		t.Fatalf("update: %+v %v %v", b, changed, err)
 	}
-	if got, _ := repo.FindByReservation(ctx, "R1"); got.Delivery.Attempts != 3 {
+	if got, _ := repo.FindByReservation(ctx, "R1"); got.Deliveries.App.Attempts != 3 {
 		t.Fatal("update by code not stored")
 	}
 	if _, _, err := repo.UpdateByCode(ctx, "zzzzz", func(*domain.Booking) bool { return true }); !errors.Is(err, domain.ErrNotFound) {
@@ -172,4 +172,20 @@ func (p *toggledPersister) Save(ctx context.Context, table string, data []byte) 
 		return errors.New("disk full")
 	}
 	return p.Persister.Save(ctx, table, data)
+}
+
+// Bookings saved before there were channels keep delivering, in the app.
+func TestBookingsSavedBeforeChannelsAreUpgradedOnLoad(t *testing.T) {
+	p := storage.NewMemoryPersister()
+	legacy := `{"R1":{"confirmationCode":"aaaaa","reservationId":"R1","guest":"ana@example.com","delivery":{"status":"pending","attempts":3}}}`
+	if err := p.Save(t.Context(), "bookings", []byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	b, err := openRepo(t, p).FindByReservation(t.Context(), "R1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Deliveries.App.Status != domain.DeliveryPending || b.Deliveries.App.Attempts != 3 {
+		t.Fatalf("not upgraded: %+v", b)
+	}
 }

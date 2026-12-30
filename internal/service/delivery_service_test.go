@@ -24,6 +24,7 @@ var testConfig = service.DeliveryConfig{
 	BaseBackoff:  time.Second,
 	MaxBackoff:   8 * time.Second,
 	Concurrency:  4,
+	ReceiptURL:   "http://server/receipts",
 }
 
 const (
@@ -112,6 +113,7 @@ func (d *fakeDevice) SentTo(code string) string {
 }
 
 type harness struct {
+	provider   *fakeProvider
 	repo       *repository.BookingRepository
 	devices    *service.DeviceService
 	bookings   *service.BookingService
@@ -135,8 +137,10 @@ func newHarnessWith(t *testing.T, p storage.Persister, device service.Notifier, 
 		t.Fatal(err)
 	}
 	log := slog.New(slog.DiscardHandler)
-	deliveries := service.NewDeliveryService(repo, deviceRepo, device, cfg, log, time.Now)
-	h := harness{
+	h := harness{provider: &fakeProvider{}}
+	deliveries := service.NewDeliveryService(repo, deviceRepo, device, h.provider, cfg, log, time.Now)
+	h = harness{
+		provider:   h.provider,
 		repo:       repo,
 		devices:    service.NewDeviceService(deviceRepo, deliveries.Expedite, log, time.Now),
 		bookings:   service.NewBookingService(repo, fixedCodes("aaaaa", "bbbbb", "ccccc"), time.Now, deliveries.Wake),
@@ -184,7 +188,7 @@ func (h harness) delivery(t *testing.T, reservationID string) domain.Delivery {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b.Delivery
+	return b.Deliveries.App
 }
 
 func TestKeepsRetryingUntilAcked(t *testing.T) {
@@ -401,7 +405,7 @@ func TestBackoffStaysWithinMaxForHugeAttemptCounts(t *testing.T) {
 				h := newHarness(t, storage.NewMemoryPersister(), device, true)
 				start := time.Now()
 				h.book(t, "R1", ana)
-				seed := func(b *domain.Booking) bool { b.Delivery.Attempts = attempts; return true }
+				seed := func(b *domain.Booking) bool { b.Deliveries.App.Attempts = attempts; return true }
 				if _, _, err := h.repo.Update(t.Context(), "R1", seed); err != nil {
 					t.Fatal(err)
 				}

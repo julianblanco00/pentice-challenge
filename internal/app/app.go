@@ -21,7 +21,13 @@ type App struct {
 	Bookings   *repository.BookingRepository
 }
 
-func New(ctx context.Context, p storage.Persister, cfg service.DeliveryConfig, log *slog.Logger) (*App, error) {
+// Providers is how to reach the SMS/email provider: its API, and the secret it signs receipts with.
+type Providers struct {
+	URL    string
+	Secret []byte
+}
+
+func New(ctx context.Context, p storage.Persister, cfg service.DeliveryConfig, providers Providers, log *slog.Logger) (*App, error) {
 	bookingRepo, err := repository.OpenBookingRepository(ctx, p)
 	if err != nil {
 		return nil, err
@@ -31,14 +37,14 @@ func New(ctx context.Context, p storage.Persister, cfg service.DeliveryConfig, l
 		return nil, err
 	}
 
-	deliveries := service.NewDeliveryService(bookingRepo, deviceRepo, notifier.NewWebhook(), cfg, log, time.Now)
+	deliveries := service.NewDeliveryService(bookingRepo, deviceRepo, notifier.NewWebhook(), notifier.NewProviderClient(providers.URL), cfg, log, time.Now)
 	bookings := service.NewBookingService(bookingRepo, domain.RandomCode, time.Now, deliveries.Wake)
 	devices := service.NewDeviceService(deviceRepo, deliveries.Expedite, log, time.Now)
 
 	return &App{
 		Handler: controller.NewRouter(
 			controller.NewBookingController(bookings, controller.NewMissLimiter(10, time.Minute, time.Now), log),
-			controller.NewDeliveryController(deliveries, log),
+			controller.NewDeliveryController(deliveries, providers.Secret, log),
 			controller.NewDeviceController(devices, log),
 		),
 		Deliveries: deliveries,

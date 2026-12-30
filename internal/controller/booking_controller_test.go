@@ -12,10 +12,13 @@ import (
 	"time"
 
 	"pentice-booking/internal/controller"
+	"pentice-booking/internal/notifier"
 	"pentice-booking/internal/repository"
 	"pentice-booking/internal/service"
 	"pentice-booking/internal/storage"
 )
+
+var receiptSecret = []byte("test-secret")
 
 func newServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -40,11 +43,11 @@ func newHandler(t *testing.T, misses *controller.MissLimiter) http.Handler {
 		t.Fatal(err)
 	}
 	log := slog.New(slog.DiscardHandler)
-	deliveries := service.NewDeliveryService(repo, deviceRepo, nil, service.DeliveryConfig{}, log, time.Now)
+	deliveries := service.NewDeliveryService(repo, deviceRepo, nil, nil, service.DeliveryConfig{}, log, time.Now)
 	bookings := service.NewBookingService(repo, func() (string, error) { return "a2b34", nil }, time.Now, nil)
 	return controller.NewRouter(
 		controller.NewBookingController(bookings, misses, log),
-		controller.NewDeliveryController(deliveries, log),
+		controller.NewDeliveryController(deliveries, receiptSecret, log),
 		controller.NewDeviceController(service.NewDeviceService(deviceRepo, nil, log, time.Now), log),
 	)
 }
@@ -84,13 +87,13 @@ func TestCreateBooking(t *testing.T) {
 func TestRepeatedCreateReportsTheCurrentDeliveryStatus(t *testing.T) {
 	srv := newServer(t)
 	body := `{"reservationId":"R1","guest":"ana@example.com"}`
-	if _, resp := post(t, srv, body); !strings.Contains(resp, `"status":"pending"`) {
+	if _, resp := post(t, srv, body); !strings.Contains(resp, `"deliveries":{"app":"pending"}`) {
 		t.Fatalf("new booking: want pending, got %s", resp)
 	}
 	if status, resp := postTo(t, srv, "/deliveries/a2b34/ack", ""); status != http.StatusOK {
 		t.Fatalf("ack: status %d, body %s", status, resp)
 	}
-	if _, resp := post(t, srv, body); !strings.Contains(resp, `"status":"delivered"`) {
+	if _, resp := post(t, srv, body); !strings.Contains(resp, `"deliveries":{"app":"delivered"}`) {
 		t.Fatalf("repeat after delivery: want delivered, got %s", resp)
 	}
 }
@@ -115,6 +118,8 @@ func TestCreateBookingRejectsBadInput(t *testing.T) {
 		`{"guest":"ana@example.com"}`,
 		`{"reservationId":"   ","guest":"ana@example.com"}`,
 		`{"reservationId":"R1"}`,
+		`{"reservationId":"R1","guest":"ana","email":"ana"}`,
+		`{"reservationId":"R1","guest":"ana","phone":"+123"}`,
 		`{"reservationId":"` + strings.Repeat("x", 65) + `","guest":"ana@example.com"}`,
 	} {
 		if status, resp := post(t, srv, body); status != http.StatusBadRequest {
@@ -203,7 +208,7 @@ func TestGetBookingReturnsPublicFieldsOnly(t *testing.T) {
 		t.Fatalf("status %d, body %s", status, body)
 	}
 	m := decodeMap(t, body)
-	if got, want := keys(m), []string{"confirmationCode", "createdAt", "delivery", "guest", "reservationId"}; !slices.Equal(got, want) {
+	if got, want := keys(m), []string{"confirmationCode", "createdAt", "deliveries", "guest", "reservationId"}; !slices.Equal(got, want) {
 		t.Fatalf("keys %v, want %v", got, want)
 	}
 	if m["confirmationCode"] != "a2b34" || m["reservationId"] != "R123" {
@@ -224,7 +229,7 @@ func TestGetBookingDeliveryState(t *testing.T) {
 	post(t, srv, `{"reservationId":"R123","guest":"ana@example.com"}`)
 
 	_, body := get(t, srv, "/a2b34")
-	d := decodeMap(t, body)["delivery"].(map[string]any)
+	d := decodeMap(t, body)["deliveries"].(map[string]any)["app"].(map[string]any)
 	if d["status"] != "pending" {
 		t.Fatalf("want pending, got %v", d["status"])
 	}
@@ -235,7 +240,7 @@ func TestGetBookingDeliveryState(t *testing.T) {
 	postTo(t, srv, "/deliveries/a2b34/ack", "")
 
 	_, body = get(t, srv, "/a2b34")
-	d = decodeMap(t, body)["delivery"].(map[string]any)
+	d = decodeMap(t, body)["deliveries"].(map[string]any)["app"].(map[string]any)
 	if d["status"] != "delivered" {
 		t.Fatalf("want delivered, got %v", d["status"])
 	}
@@ -343,5 +348,110 @@ func TestGetBookingCountsAnIPv6NetworkAsOneClient(t *testing.T) {
 	}
 	if got := lookup("192.0.2.1:1000"); got != http.StatusNotFound {
 		t.Fatalf("IPv4 client: want 404, got %d", got)
+	}
+}
+
+func put(t *testing.T, srv *httptest.Server, path, body string) (int, http.Header, string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+path, strings.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, string(b)
+}
+
+func TestCreateBookingWithEmailAndPhoneUsesThreeChannels(t *testing.T) {
+	srv := newServer(t)
+	status, resp := post(t, srv, `{"reservationId":"R1","guest":"ana","email":" Ana@Example.com ","phone":"+54 9 11 2233-4455"}`)
+	if status != http.StatusCreated || !strings.Contains(resp, `"deliveries":{"app":"pending","email":"pending","sms":"pending"}`) {
+		t.Fatalf("status %d, body %s", status, resp)
+	}
+	_, body := get(t, srv, "/a2b34")
+	d := decodeMap(t, body)["deliveries"].(map[string]any)
+	if got := keys(d); !slices.Equal(got, []string{"app", "email", "sms"}) {
+		t.Fatalf("channels %v", got)
+	}
+	if to := d["sms"].(map[string]any)["to"]; to != "+***55" {
+		t.Fatalf("sms to %v, want masked", to)
+	}
+	if to := d["email"].(map[string]any)["to"]; to != "a***@example.com" {
+		t.Fatalf("email to %v, want masked and normalized", to)
+	}
+}
+
+func TestChangeContact(t *testing.T) {
+	srv := newServer(t)
+	post(t, srv, `{"reservationId":"R1","guest":"ana","phone":"+5491111111111"}`)
+
+	status, _, resp := put(t, srv, "/bookings/R1/contact", `{"phone":"+54 9 2222 222222"}`)
+	if status != http.StatusOK || !strings.Contains(resp, `"channel":"sms"`) || !strings.Contains(resp, `"to":"+***22"`) {
+		t.Fatalf("change: status %d, body %s", status, resp)
+	}
+	for body, want := range map[string]int{
+		`{"email":"ana@example.com"}`: http.StatusOK, // adds the email channel
+		`{}`:                          http.StatusBadRequest,
+		`{"email":"ana@example.com","phone":"+5491111111"}`: http.StatusBadRequest,
+		`{"phone":"123"}`: http.StatusBadRequest,
+	} {
+		if status, _, resp := put(t, srv, "/bookings/R1/contact", body); status != want {
+			t.Errorf("%s: want %d, got %d (%s)", body, want, status, resp)
+		}
+	}
+	if status, _, _ := put(t, srv, "/bookings/R404/contact", `{"phone":"+5491111111111"}`); status != http.StatusNotFound {
+		t.Fatalf("unknown reservation: want 404, got %d", status)
+	}
+}
+
+func TestBlankContactFieldsCountAsAbsent(t *testing.T) {
+	srv := newServer(t)
+	status, resp := post(t, srv, `{"reservationId":"R1","guest":"ana","email":"   ","phone":"+5491111111111"}`)
+	if status != http.StatusCreated || strings.Contains(resp, `"email"`) {
+		t.Fatalf("blank email made a channel: status %d, body %s", status, resp)
+	}
+	status, _, resp = put(t, srv, "/bookings/R1/contact", `{"phone":"   ","email":"ana@example.com"}`)
+	if status != http.StatusOK || !strings.Contains(resp, `"channel":"email"`) {
+		t.Fatalf("blank phone was picked: status %d, body %s", status, resp)
+	}
+}
+
+func postReceipt(t *testing.T, srv *httptest.Server, path, body, signature string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
+	req.Header.Set(notifier.SignatureHeader, signature)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestReceiptMustBeSignedAndUnknownOnesAreIgnored(t *testing.T) {
+	srv := newServer(t)
+	post(t, srv, `{"reservationId":"R1","guest":"ana","phone":"+5491111111111"}`)
+	body := `{"id":"sms_1","status":"delivered"}`
+	sig := notifier.Sign(receiptSecret, []byte(body))
+
+	if status, _ := postReceipt(t, srv, "/receipts/R1", body, "deadbeef"); status != http.StatusUnauthorized {
+		t.Fatalf("bad signature: want 401, got %d", status)
+	}
+	if status, _ := postReceipt(t, srv, "/receipts/R1", body, ""); status != http.StatusUnauthorized {
+		t.Fatalf("no signature: want 401, got %d", status)
+	}
+	bad := `{"id":"sms_1","status":"read"}`
+	if status, _ := postReceipt(t, srv, "/receipts/R1", bad, notifier.Sign(receiptSecret, []byte(bad))); status != http.StatusBadRequest {
+		t.Fatalf("bad status: want 400, got %d", status)
+	}
+	for _, path := range []string{"/receipts/R1", "/receipts/R404"} {
+		if status, resp := postReceipt(t, srv, path, body, sig); status != http.StatusOK || !strings.Contains(resp, "ignored") {
+			t.Fatalf("%s unknown message: want 200 ignored, got %d %s", path, status, resp)
+		}
+	}
+	if _, body := get(t, srv, "/a2b34"); !strings.Contains(body, `"sms":{"status":"pending"`) {
+		t.Fatalf("an ignored receipt changed the booking: %s", body)
 	}
 }

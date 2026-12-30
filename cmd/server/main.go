@@ -28,6 +28,12 @@ func main() {
 func run(log *slog.Logger) error {
 	addr := cmp.Or(os.Getenv("ADDR"), ":3000")
 	dataDir := cmp.Or(os.Getenv("DATA_DIR"), "data")
+	publicURL := cmp.Or(os.Getenv("PUBLIC_URL"), "http://localhost:3000")
+	providerURL := cmp.Or(os.Getenv("PROVIDER_URL"), "http://localhost:3001")
+	secret := os.Getenv("PROVIDER_SECRET")
+	if secret == "" {
+		return errors.New("PROVIDER_SECRET is required: the SMS/email provider signs its receipts with it")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -40,7 +46,8 @@ func run(log *slog.Logger) error {
 		FastWindow:     5 * time.Minute,
 		SlowMaxBackoff: 15 * time.Minute,
 		Concurrency:    8,
-	}, log)
+		ReceiptURL:     publicURL + "/receipts",
+	}, app.Providers{URL: providerURL, Secret: []byte(secret)}, log)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,10 @@ import (
 	"net/http"
 )
 
+// retryAfterSendSeconds is the Retry-After for a request that must wait for an in-flight send
+// to finish: about one send timeout.
+const retryAfterSendSeconds = "3"
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
